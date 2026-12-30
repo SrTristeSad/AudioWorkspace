@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "aw/tracktion_session.hpp"
+#include "aw/pad_voice.hpp"
+#include <algorithm>
+#include <limits>
 #include <tracktion_engine/tracktion_engine.h>
 #include <cmath>
 #include <stdexcept>
@@ -22,20 +25,125 @@ float gainDb(double gain) {
 }
 auto tp(double seconds) { return te::TimePosition::fromSeconds(seconds); }
 auto td(double seconds) { return te::TimeDuration::fromSeconds(seconds); }
+
+class SessionBehaviour final : public te::EngineBehaviour {
+public:
+    bool shouldProcessMutedTracks() override { return true; }
+};
+
+class PadPlaybackPlugin final : public te::Plugin {
+public:
+    static constexpr const char* xmlTypeName = "aw_live_pad";
+    static const char* getPluginName() { return "Live Pad"; }
+    explicit PadPlaybackPlugin(te::PluginCreationInfo info) : Plugin(info) {}
+    ~PadPlaybackPlugin() override { notifyListenersOfDeletion(); }
+    juce::String getName() const override { return getPluginName(); }
+    juce::String getPluginType() override { return xmlTypeName; }
+    juce::String getSelectableDescription() override { return getName(); }
+    BusLayout getBusses() const override { return BusLayout::singleStereoInOut(); }
+    int getNumOutputChannelsGivenInputs(int n) override { return std::max(2,n); }
+    bool producesAudioWhenNoAudioInput() override { return true; }
+    bool noTail() override { return false; }
+    void initialise(const te::PluginInitialisationInfo& info) override {
+        if (voice) voice->prepare(info.sampleRate);
+    }
+    void deinitialise() override {}
+    void applyToBuffer(const te::PluginRenderContext& ctx) override {
+        if (!voice || ctx.isRendering || !ctx.destBuffer || ctx.destBuffer->getNumChannels() == 0) return;
+        auto* b = ctx.destBuffer;
+        voice->render(b->getWritePointer(0, ctx.bufferStartSample),
+            b->getNumChannels() > 1 ? b->getWritePointer(1, ctx.bufferStartSample) : nullptr,
+            ctx.bufferNumSamples);
+    }
+    std::unique_ptr<PadVoicePlayer> voice;
+};
+
+std::unique_ptr<PadVoicePlayer> decodePad(te::Engine& engine, const Pad& pad) {
+    std::unique_ptr<juce::AudioFormatReader> r(
+        engine.getAudioFileFormatManager().readFormatManager.createReaderFor(fileFor(pad.source)));
+    if (!r || !std::isfinite(r->sampleRate) || r->sampleRate <= 0 || r->lengthInSamples <= 0)
+        throw std::runtime_error("cannot decode pad audio: " + pad.name);
+    const auto requested = pad.duration * r->sampleRate;
+    // Bound individual memory usage, not the number of pads.
+    constexpr double maxFrames = 32.0 * 1024 * 1024;
+    if (!std::isfinite(requested) || requested <= 0 || requested > maxFrames
+        || requested > static_cast<double>(r->lengthInSamples) + r->sampleRate * .02)
+        throw std::runtime_error("pad audio range exceeds source or preload limit: " + pad.name);
+    const int frames = static_cast<int>(std::min<double>(r->lengthInSamples, std::max(1.0, std::round(requested))));
+    juce::AudioBuffer<float> b(2, frames);
+    if (!r->read(&b, 0, frames, 0, true, true))
+        throw std::runtime_error("pad audio decode failed: " + pad.name);
+    return std::make_unique<PadVoicePlayer>(
+        std::vector<float>(b.getReadPointer(0), b.getReadPointer(0) + frames),
+        std::vector<float>(b.getReadPointer(1), b.getReadPointer(1) + frames), r->sampleRate);
+}
+
 }
 struct TracktionSession::Impl {
-    te::Engine engine{"Audio Workspace"};
+    te::Engine engine{"Audio Workspace", nullptr, std::make_unique<SessionBehaviour>()};
     std::unique_ptr<te::Edit> edit;
     std::unordered_map<Id, te::AudioTrack*> tracks;
     std::unordered_map<Id, te::WaveAudioClip::Ptr> clips;
+    struct LivePad {
+        Pad snapshot;
+        PadPlaybackPlugin* plugin{};
+    };
+    std::unordered_map<Id, LivePad> pads;
+    const Project* preparedProject{};
+    Project* recordingProject{};
+    double lastTime{};
+    bool hosted{};
+    explicit Impl(AudioMode mode) : hosted(mode == AudioMode::hosted) {
+        engine.getPluginManager().createBuiltInType<PadPlaybackPlugin>();
+        if (hosted) {
+            auto& dm = engine.getDeviceManager();
+            auto& io = dm.getHostedAudioDeviceInterface();
+            te::HostedAudioDeviceInterface::Parameters p;
+            p.sampleRate = 48000; p.blockSize = 256;
+            dm.setCpuLimitBeforeMuting(1000.0);
+            io.initialise(p); io.prepareToPlay(p.sampleRate, p.blockSize);
+            dm.dispatchPendingUpdates();
+        }
+    }
+    void requireProject(Project& p) {
+        if (preparedProject != &p || (recordingProject && recordingProject != &p)
+            || (p.recording() != (recordingProject != nullptr)))
+            throw std::logic_error("prepare the same project and use the session recording API");
+    }
+    LivePad& live(Project& project, Id id) {
+        requireProject(project);
+        auto& entry = pads.at(id);
+        auto it = std::find_if(project.pads().begin(),project.pads().end(),[&](const auto& p){return p.id == id;});
+        if (it == project.pads().end() || it->source != entry.snapshot.source
+            || it->mode != entry.snapshot.mode || it->duration != entry.snapshot.duration)
+            throw std::logic_error("reprepare performance after pad changes");
+        return entry;
+    }
+    void stopPads() {
+        for (auto& [id,p] : pads)
+            if (!p.plugin->voice->stop()) throw std::runtime_error("pad command queue full; retry stop");
+    }
+    double eventTime() {
+        auto& transport = getEdit().getTransport();
+        auto* context = transport.getCurrentPlaybackContext();
+        const auto time = context && context->isPlaying() ? context->getPosition() : transport.getPosition();
+        lastTime = std::max(lastTime, time.inSeconds());
+        return lastTime;
+    }
     te::Edit& getEdit() {
         if (!edit) throw std::logic_error("load a project first");
         return *edit;
     }
 };
-TracktionSession::TracktionSession() : impl_(std::make_unique<Impl>()) {}
+TracktionSession::TracktionSession(AudioMode mode) : impl_(std::make_unique<Impl>(mode)) {}
 TracktionSession::~TracktionSession() {
-    if (impl_->edit) stop();
+    if (impl_->edit) impl_->edit->getTransport().stop(false, true);
+    impl_->clips.clear(); impl_->pads.clear(); impl_->edit.reset();
+    if (impl_->hosted) {
+        auto& dm = impl_->engine.getDeviceManager();
+        dm.deviceManager.closeAudioDevice();
+        dm.removeHostedAudioDeviceInterface();
+    }
 }
 double TracktionSession::audioDuration(const std::filesystem::path& file) {
     te::AudioFile af(impl_->engine, fileFor(file));
@@ -43,7 +151,7 @@ double TracktionSession::audioDuration(const std::filesystem::path& file) {
     return af.getLength();
 }
 void TracktionSession::loadProject(const Project& project, const std::filesystem::path& file) {
-    if (project.recording()) throw std::logic_error("finish performance before loading studio");
+    if (project.recording() || impl_->recordingProject) throw std::logic_error("finish performance before loading studio");
     // Validate sources before replacing the previous arrangement.
     for (const auto& t : project.tracks())
         for (const auto& c : t.clips) {
@@ -51,7 +159,7 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
             if (c.sourceOffset >= length || c.sourceDuration > length + 0.02)
                 throw std::runtime_error("clip range outside source audio");
         }
-    if (impl_->edit) stop();
+    if (impl_->edit) impl_->edit->getTransport().stop(false, true);
     auto edit = te::createEmptyEdit(impl_->engine, fileFor(file));
     if (!edit) throw std::runtime_error("cannot create edit");
     edit->tempoSequence.getTempo(0)->setBpm(project.bpm());
@@ -84,16 +192,80 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
         }
     }
     if (auto v = edit->getMasterVolumePlugin()) v->setVolumeDb(gainDb(project.masterGain()));
-    impl_->clips.clear(); impl_->tracks.clear();
+    impl_->clips.clear(); impl_->tracks.clear(); impl_->pads.clear(); impl_->preparedProject = nullptr;
     impl_->edit = std::move(edit);
     impl_->tracks = std::move(newTracks); impl_->clips = std::move(newClips);
 }
+void TracktionSession::preparePerformance(const Project& project, const std::filesystem::path& file) {
+    if (project.recording() || impl_->recordingProject) throw std::logic_error("finish recording before preparing");
+    std::vector<std::unique_ptr<PadVoicePlayer>> samples;
+    samples.reserve(project.pads().size());
+    for (const auto& pad : project.pads()) samples.push_back(decodePad(impl_->engine, pad));
+    loadProject(project, file);
+    for (std::size_t i=0; i<project.pads().size(); ++i) {
+        const auto& pad = project.pads()[i];
+        auto plugin = impl_->getEdit().getPluginCache().createNewPlugin(PadPlaybackPlugin::xmlTypeName, {});
+        auto* live = dynamic_cast<PadPlaybackPlugin*>(plugin.get());
+        if (!live) throw std::runtime_error("cannot create live pad processor");
+        live->voice = std::move(samples[i]);
+        impl_->tracks.at(pad.track)->pluginList.insertPlugin(plugin, 0, nullptr);
+        impl_->pads.emplace(pad.id, Impl::LivePad{pad,live});
+    }
+    impl_->getEdit().getTransport().ensureContextAllocated(true);
+    impl_->preparedProject = &project;
+}
+std::optional<Id> TracktionSession::pressPad(Project& project, Id id) {
+    auto& live = impl_->live(project,id);
+    const auto it = std::find_if(project.pads().begin(),project.pads().end(),[&](const auto& p){return p.id==id;});
+    const auto time = impl_->recordingProject ? impl_->eventTime() : position();
+    if (!live.plugin->voice->press(it->mode, static_cast<float>(it->gain)))
+        throw std::runtime_error("pad command queue full; retry press");
+    return project.triggerPad(id,time);
+}
+void TracktionSession::releasePad(Project& project, Id id) {
+    auto& live = impl_->live(project,id);
+    if (live.snapshot.mode != PadMode::hold) return;
+    const auto time = impl_->recordingProject ? impl_->eventTime() : position();
+    if (!live.plugin->voice->release()) throw std::runtime_error("pad command queue full; retry release");
+    project.releasePad(id,time);
+}
+void TracktionSession::beginPerformance(Project& project) {
+    impl_->requireProject(project);
+    if (impl_->recordingProject) throw std::logic_error("already recording");
+    impl_->stopPads();
+    impl_->lastTime = position();
+    project.beginPerformance(impl_->lastTime);
+    impl_->recordingProject = &project;
+    play();
+}
+void TracktionSession::finishPerformance(Project& project) {
+    impl_->requireProject(project);
+    if (!impl_->recordingProject) throw std::logic_error("no recording in progress");
+    impl_->stopPads();
+    project.finishPerformance(impl_->eventTime());
+    impl_->recordingProject = nullptr;
+    impl_->getEdit().getTransport().stop(false, false);
+}
+void TracktionSession::processHostedBlock(float* left, float* right, int frames) {
+    if (!impl_->hosted || !left || !right || frames != 256)
+        throw std::invalid_argument("hosted mode requires a stereo 256-frame block");
+    float* channels[] = {left,right};
+    juce::AudioBuffer<float> buffer(channels,2,frames);
+    juce::MidiBuffer midi;
+    impl_->engine.getDeviceManager().getHostedAudioDeviceInterface().processBlock(buffer,midi);
+}
 bool TracktionSession::save(const std::filesystem::path& file) {
+    if (impl_->preparedProject) throw std::logic_error("load studio arrangement before saving");
     return te::EditFileOperations(impl_->getEdit()).writeToFile(fileFor(file), false);
 }
 void TracktionSession::play() { impl_->getEdit().getTransport().play(false); }
-void TracktionSession::stop() { impl_->getEdit().getTransport().stop(false, true); }
+void TracktionSession::stop() {
+    if (impl_->recordingProject) throw std::logic_error("finish recording before stopping");
+    impl_->stopPads();
+    impl_->getEdit().getTransport().stop(false, !impl_->preparedProject);
+}
 void TracktionSession::seek(double seconds) {
+    if (impl_->recordingProject) throw std::logic_error("finish recording before seeking");
     if (!std::isfinite(seconds) || seconds < 0) throw std::invalid_argument("invalid position");
     impl_->getEdit().getTransport().setPosition(tp(seconds));
 }

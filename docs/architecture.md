@@ -1,31 +1,32 @@
-# Architecture and initial status
+# Architecture and status
 
-- `aw::Project`: neutral, shared document model (IDs, pads, tracks, clips, gains,
-  mute, tempo, recording events). Pads have no hardcoded count.
-- `aw::TracktionSession`: concrete adapter to the upstream engine. Builds a
-  stopped multitrack Edit from the model; maps IDs to Tracktion objects; connects
-  transport and gain/mute controls; saves the generated Tracktion edit.
-- Future UI: Performance and Studio use the same Project, not independent files.
-  Performance records trigger events against one transport clock. The backing
-  track is independent, and each pad owns a separate track.
-- A live preview path for taps, hold/loop playback and sample-accurate transport
-  synchronization is not implemented yet. The current event recorder is a
-  control-thread model, not a real-time sound generator.
-- Editing through this model currently requires rebuilding the stopped engine
-  arrangement; live structural edits, undo/redo, DSP chains, automation, project
-  persistence including pad metadata, waveform cache, and native UI remain.
-- The probe accepts an existing user-provided sound file; no music assets are
-  provided. It writes a Tracktion edit rather than a complete application project.
-- A Windows GitHub Actions definition is included, but no workflow run is
-  claimed before the repository is created and pushed.
-
-## Validation at this snapshot
-
-- GCC 14: project model built with C++20; all unit assertions passed; CTest 1/1.
-- Tracktion Engine 3.5.0 and the exact JUCE gitlink revision were retrieved
-  over HTTPS. Both source trees were left unchanged.
-- The adapter and probe passed a C++20 syntax/API check against the real
-  Tracktion and JUCE headers (not just a mock interface).
-- Full Linux link/run was blocked by missing system development packages
-  (JUCE's juceaide could not find ft2build.h among other dependencies).
-  Windows build and runtime have not been tested yet.
+- `aw::Project`: shared document model (stable IDs, pads, tracks, clips, gain,
+  mute, tempo and recording events). No fixed number of pads.
+- `aw::TracktionSession`: adapter to the pinned, unmodified upstream engine.
+  Studio loads multitrack edits; clip, track and master controls map to Tracktion.
+- `preparePerformance` decodes user samples before playback and attaches one
+  internal Tracktion plugin to each pad's own track, before track volume/mute.
+  The existing backing and recorded tracks are part of the same edit.
+- `pressPad` and `releasePad` enqueue real-time commands; previews work without
+  recording. `PadVoicePlayer` mixes samples without allocation, disk access or
+  locks in its callback. It handles one-shot overlap, toggle loops and hold
+  release, with linear sample-rate conversion. Each pad has 16 simultaneous
+  one-shot voices and a bounded SPSC command queue; individual samples are
+  preloaded (maximum 32 Mi frames each). Those are implementation limits, not
+  a pad-count limit.
+- `beginPerformance` / `finishPerformance` coordinate recording and playback
+  using the Tracktion transport. Recorded events become clips on independent
+  pad tracks. For Studio, call `loadProject` with the same model after finishing;
+  transient live plugins are not saved into the studio edit.
+- Session and project APIs are for the control/message thread. Source or mode
+  changes and structural edits require re-preparation. Pad gain is read on
+  triggering; track and master gain are live. Muted tracks keep processing so
+  voice position and queued events do not freeze.
+- Event alignment is at control/audio-block granularity, not sample-accurate
+  event scheduling. One-shot model clips retain their full duration even if the
+  session is stopped early. Quantization, undo/redo, waveform cache, complete
+  project persistence, native UI and device latency characterization remain.
+- The Windows workflow builds actual Tracktion and runs model, pad DSP, and
+  hosted audio tests. The hosted test sends generated non-musical PCM through
+  the engine and verifies audition, loop, mute, recording and Studio save with
+  no physical audio device. This is not a physical-device latency test.

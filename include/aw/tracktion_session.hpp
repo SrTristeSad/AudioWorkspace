@@ -8,7 +8,8 @@ namespace aw {
 // Construct and call on the JUCE message thread. Project remains independent.
 class TracktionSession {
 public:
-    TracktionSession();
+    enum class AudioMode { device, hosted };
+    explicit TracktionSession(AudioMode = AudioMode::device);
     ~TracktionSession();
     TracktionSession(const TracktionSession&) = delete;
     TracktionSession& operator=(const TracktionSession&) = delete;
@@ -16,6 +17,16 @@ public:
     double audioDuration(const std::filesystem::path& file);
     // Rebuilds a stopped arrangement from the shared project. Not a live update API.
     void loadProject(const Project&, const std::filesystem::path& editFile);
+    // Load sample buffers and attach live processors to each pad track.
+    // Reprepare after changing pad sources/modes or track structure.
+    void preparePerformance(const Project&, const std::filesystem::path& editFile);
+    std::optional<Id> pressPad(Project&, Id);
+    void releasePad(Project&, Id);
+    // The same project must outlive an active recording.
+    void beginPerformance(Project&);
+    void finishPerformance(Project&);
+    // Hosted mode uses stereo 48 kHz, 256-frame blocks (no hardware).
+    void processHostedBlock(float* left, float* right, int frames);
     bool save(const std::filesystem::path& editFile);
     void play();
     void stop();

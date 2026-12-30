@@ -13,5 +13,5 @@ jobs:
         run: cmake -S . -B build -A x64 -DAW_WITH_TRACKTION=ON
       - name: Build
         run: cmake --build build --config Release --parallel 2
-      - name: Test project model
+      - name: Test project model and real-time pad playback
         run: ctest --test-dir build -C Release --output-on-failure
