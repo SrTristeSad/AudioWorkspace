@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "aw/project.hpp"
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+
+namespace aw {
+namespace {
+void require(bool ok, const char* msg) { if (!ok) throw std::invalid_argument(msg); }
+void nonnegative(double v) { require(std::isfinite(v) && v >= 0, "invalid time"); }
+void positive(double v) { require(std::isfinite(v) && v > 0, "invalid duration"); }
+void validGain(double v) { require(std::isfinite(v) && v >= 0 && v <= 1.5, "gain outside [0, 1.5]"); }
+}
+Track& Project::track(Id id) {
+    for (auto& t : tracks_) if (t.id == id) return t;
+    throw std::out_of_range("unknown track");
+}
+Pad& Project::pad(Id id) {
+    for (auto& p : pads_) if (p.id == id) return p;
+    throw std::out_of_range("unknown pad");
+}
+Track& Project::containing(Id id) {
+    for (auto& t : tracks_) for (const auto& c : t.clips) if (c.id == id) return t;
+    throw std::out_of_range("unknown clip");
+}
+Clip& Project::clip(Id id) {
+    for (auto& c : containing(id).clips) if (c.id == id) return c;
+    throw std::out_of_range("unknown clip");
+}
+void Project::setBpm(double v) {
+    require(std::isfinite(v) && v >= 20 && v <= 400, "BPM outside [20, 400]");
+    bpm_ = v;
+}
+void Project::setMasterGain(double v) { validGain(v); masterGain_ = v; }
+Id Project::addTrack(std::string name) {
+    auto id = newId();
+    tracks_.push_back({id, std::move(name), std::nullopt, 1.0, false, {}});
+    return id;
+}
+Id Project::addPad(std::string name, std::filesystem::path source, double seconds, PadMode mode) {
+    positive(seconds); require(!source.empty(), "missing pad sample");
+    auto id = newId();
+    auto t = addTrack(name);
+    track(t).pad = id;
+    pads_.push_back({id, t, std::move(name), std::move(source), seconds, 1.0, mode});
+    return id;
+}
+void Project::configurePad(Id id, double gain, PadMode mode, std::uint32_t colour) {
+    validGain(gain);
+    auto& p = pad(id);
+    require(!active_.contains(id), "cannot change an active pad");
+    p.gain = gain; p.mode = mode; p.colour = colour & 0xffffffu;
+}
+Id Project::addAudio(Id tid, std::string name, std::filesystem::path file, double start, double duration) {
+    nonnegative(start); positive(duration); require(!file.empty(), "missing audio source");
+    auto& t = track(tid);
+    auto id = newId();
+    t.clips.push_back({id, std::move(name), std::move(file), start, duration, 0, duration});
+    return id;
+}
+Id Project::importBacking(std::filesystem::path file, double seconds) {
+    positive(seconds); require(!file.empty(), "missing backing audio");
+    auto t = addTrack("Base musical");
+    addAudio(t, "Base musical", std::move(file), 0, seconds);
+    return t;
+}
+void Project::setTrackGain(Id id, double gain) { validGain(gain); track(id).gain = gain; }
+void Project::muteTrack(Id id, bool mute) { track(id).muted = mute; }
+void Project::eraseTrack(Id id) {
+    require(!recording_, "stop recording before deleting tracks");
+    (void) track(id);
+    std::erase_if(pads_, [id](auto& p) { return p.track == id; });
+    std::erase_if(tracks_, [id](auto& t) { return t.id == id; });
+}
+void Project::setClipGain(Id id, double gain) { validGain(gain); clip(id).gain = gain; }
+void Project::moveClip(Id id, double start) {
+    require(!recording_, "stop recording before editing clips");
+    nonnegative(start); clip(id).start = start;
+}
+Id Project::duplicateClip(Id id) {
+    require(!recording_, "stop recording before editing clips");
+    auto& t = containing(id);
+    auto c = clip(id); c.id = newId(); c.start += c.duration;
+    t.clips.push_back(c); return c.id;
+}
+Id Project::splitClip(Id id, double at) {
+    require(!recording_, "stop recording before editing clips");
+    nonnegative(at);
+    auto& t = containing(id);
+    auto& left = clip(id);
+    require(!left.loop, "loop splitting is not implemented");
+    require(at > left.start && at < left.start + left.duration, "split must be inside clip");
+    auto right = left; right.id = newId();
+    const double first = at - left.start;
+    right.start = at; right.duration -= first; right.sourceOffset += first;
+    right.fadeIn = 0; left.fadeOut = 0; left.duration = first;
+    left.fadeIn = std::min(left.fadeIn, left.duration);
+    right.fadeOut = std::min(right.fadeOut, right.duration);
+    t.clips.push_back(right);
+    return right.id;
+}
+void Project::eraseClip(Id id) {
+    require(!recording_, "stop recording before editing clips");
+    auto& t = containing(id); std::erase_if(t.clips, [id](auto& c){ return c.id == id; });
+}
+void Project::checkTime(double time) {
+    nonnegative(time);
+    require(time >= lastTime_, "transport clock moved backwards");
+    lastTime_ = time;
+}
+void Project::beginPerformance(double t) {
+    require(!recording_, "already recording");
+    nonnegative(t); lastTime_ = t; active_.clear(); recording_ = true;
+}
+std::optional<Id> Project::triggerPad(Id id, double time) {
+    auto& p = pad(id);
+    if (!recording_) return std::nullopt;
+    checkTime(time);
+    if (active_.contains(id)) {
+        if (p.mode == PadMode::loop) finishActive(id, time);
+        return std::nullopt;
+    }
+    auto cid = addAudio(p.track, p.name, p.source, time, p.duration);
+    auto& c = clip(cid); c.gain = p.gain;
+    c.loop = p.mode == PadMode::loop;
+    if (p.mode != PadMode::oneShot) active_.emplace(id, cid);
+    return cid;
+}
+void Project::finishActive(Id id, double time) {
+    const auto it = active_.find(id);
+    if (it == active_.end()) return;
+    auto& c = clip(it->second);
+    const auto elapsed = std::max(0.001, time - c.start);
+    c.duration = c.loop ? elapsed : std::min(elapsed, c.sourceDuration);
+    active_.erase(it);
+}
+void Project::releasePad(Id id, double time) {
+    auto& p = pad(id);
+    if (!recording_) return;
+    checkTime(time);
+    if (p.mode == PadMode::hold) finishActive(id, time);
+}
+void Project::finishPerformance(double time) {
+    require(recording_, "no recording in progress");
+    checkTime(time);
+    while (!active_.empty()) finishActive(active_.begin()->first, time);
+    recording_ = false;
+}
+}

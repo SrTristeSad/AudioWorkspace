@@ -1,0 +1,17 @@
+name: Windows build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DAW_WITH_TRACKTION=ON
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+      - name: Test project model
+        run: ctest --test-dir build -C Release --output-on-failure
