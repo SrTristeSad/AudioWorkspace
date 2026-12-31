@@ -78,6 +78,27 @@ void applyEffect(te::Plugin& plugin,const EffectSettings& settings,bool enabled)
     plugin.setEnabled(enabled);
 }
 
+class SessionUIBehaviour final : public te::UIBehaviour {
+public:
+    void runTaskWithProgressBar(te::ThreadPoolJobWithProgress& task) override {
+        while (task.runJob() == juce::ThreadPoolJob::jobNeedsRunningAgain) {}
+    }
+};
+std::unique_ptr<juce::AudioFormatReader> readAudio(te::Engine& engine,const std::filesystem::path& file) {
+    std::unique_ptr<juce::AudioFormatReader> r(
+        engine.getAudioFileFormatManager().readFormatManager.createReaderFor(fileFor(file)));
+    if (!r || !std::isfinite(r->sampleRate) || r->sampleRate<=0 || r->lengthInSamples<=0
+        || r->numChannels==0 || r->numChannels>64)
+        throw std::runtime_error("invalid or unsupported audio file");
+    return r;
+}
+AudioInfo audioInfo(const juce::AudioFormatReader& r) {
+    return {r.lengthInSamples/r.sampleRate,r.sampleRate,r.numChannels,r.bitsPerSample};
+}
+std::string mediaName(const std::filesystem::path& file) {
+    auto name=file.stem().u8string();
+    return {name.begin(),name.end()};
+}
 class SessionBehaviour final : public te::EngineBehaviour {
 public:
     bool shouldProcessMutedTracks() override { return true; }
@@ -132,7 +153,9 @@ std::unique_ptr<PadVoicePlayer> decodePad(te::Engine& engine, const Pad& pad) {
 
 }
 struct TracktionSession::Impl : private juce::Timer {
-    te::Engine engine{"Audio Workspace", nullptr, std::make_unique<SessionBehaviour>()};
+    te::Engine engine{"Audio Workspace", std::make_unique<SessionUIBehaviour>(), std::make_unique<SessionBehaviour>()};
+    struct WaveCache { std::filesystem::path path; std::uintmax_t bytes; std::filesystem::file_time_type stamp; std::size_t bins; Waveform waveform; };
+    std::vector<WaveCache> waveCache;
     std::unique_ptr<te::Edit> edit;
     std::unordered_map<Id, te::AudioTrack*> tracks;
     std::unordered_map<Id, te::WaveAudioClip::Ptr> clips;
@@ -275,6 +298,110 @@ double TracktionSession::audioDuration(const std::filesystem::path& file) {
     te::AudioFile af(impl_->engine, fileFor(file));
     if (!af.isValid()) throw std::runtime_error("invalid or unsupported audio file");
     return af.getLength();
+}
+AudioInfo TracktionSession::inspectAudio(const std::filesystem::path& file) {
+    return audioInfo(*readAudio(impl_->engine,file));
+}
+Waveform TracktionSession::waveform(const std::filesystem::path& file,std::size_t bins) {
+    namespace fs=std::filesystem;
+    if(bins==0 || bins>8192) throw std::invalid_argument("waveform bins outside [1,8192]");
+    const auto path=fs::absolute(file).lexically_normal();
+    const auto bytes=fs::file_size(path);
+    const auto stamp=fs::last_write_time(path);
+    auto& cache=impl_->waveCache;
+    for(const auto& item:cache)
+        if(item.path==path && item.bins==bins && item.bytes==bytes && item.stamp==stamp) return item.waveform;
+    auto r=readAudio(impl_->engine,path);
+    Waveform result; result.info=audioInfo(*r);
+    const auto total=r->lengthInSamples;
+    const auto count=std::min<juce::int64>(total,static_cast<juce::int64>(bins));
+    result.peaks.reserve(static_cast<std::size_t>(count));
+    constexpr int blockSize=8192;
+    juce::AudioBuffer<float> buffer(static_cast<int>(r->numChannels),blockSize);
+    auto boundary=[&](juce::int64 i){return (total/count)*i+(total%count)*i/count;};
+    for(juce::int64 i=0;i<count;++i) {
+        float lo=std::numeric_limits<float>::infinity(),hi=-lo;
+        const auto end=boundary(i+1);
+        for(auto at=boundary(i);at<end;) {
+            const int n=static_cast<int>(std::min<juce::int64>(blockSize,end-at));
+            if(!r->read(&buffer,0,n,at,true,true)) throw std::runtime_error("waveform decode failed");
+            for(int c=0;c<buffer.getNumChannels();++c) {
+                const auto* data=buffer.getReadPointer(c);
+                for(int j=0;j<n;++j) {
+                    if(!std::isfinite(data[j])) throw std::runtime_error("non-finite audio sample");
+                    lo=std::min(lo,data[j]); hi=std::max(hi,data[j]);
+                }
+            }
+            at+=n;
+        }
+        result.peaks.push_back({lo,hi});
+    }
+    if(fs::file_size(path)!=bytes || fs::last_write_time(path)!=stamp)
+        throw std::runtime_error("audio changed during waveform read");
+    std::erase_if(cache,[&](const auto& item){return item.path==path && item.bins==bins;});
+    if(cache.size()>=16) cache.erase(cache.begin());
+    cache.push_back({path,bytes,stamp,bins,result});
+    return result;
+}
+Id TracktionSession::importAudio(Project& p,Id track,const std::filesystem::path& file,double start) {
+    if(p.recording() || impl_->recordingProject) throw std::logic_error("finish recording before importing");
+    auto path=std::filesystem::absolute(file).lexically_normal();
+    return p.addAudio(track,mediaName(path),path,start,inspectAudio(path).seconds);
+}
+Id TracktionSession::importPad(Project& p,const std::filesystem::path& file,PadMode mode) {
+    if(p.recording() || impl_->recordingProject) throw std::logic_error("finish recording before importing");
+    auto path=std::filesystem::absolute(file).lexically_normal();
+    return p.addPad(mediaName(path),path,inspectAudio(path).seconds,mode);
+}
+std::size_t TracktionSession::relinkMedia(Project& p,const std::filesystem::path& previous,const std::filesystem::path& replacement) {
+    if(p.recording() || impl_->recordingProject) throw std::logic_error("finish recording before relinking");
+    return ProjectMedia::relink(p,previous,replacement,inspectAudio(replacement).seconds);
+}
+void TracktionSession::exportAudio(const std::filesystem::path& output,const ExportOptions& o) {
+    namespace fs=std::filesystem;
+    auto& edit=impl_->getEdit();
+    if(impl_->preparedProject || impl_->recordingProject || edit.getTransport().isPlaying())
+        throw std::logic_error("load and stop Studio before exporting");
+    if((o.format!=ExportFormat::wav && o.format!=ExportFormat::flac)
+        || (o.sampleRate!=44100 && o.sampleRate!=48000 && o.sampleRate!=96000)
+        || (o.bitDepth!=16 && o.bitDepth!=24)
+        || !std::isfinite(o.tailSeconds) || o.tailSeconds<0 || o.tailSeconds>30)
+        throw std::invalid_argument("invalid export options");
+    const auto destination=fs::absolute(output).lexically_normal();
+    auto dest=fileFor(destination);
+    if(!dest.hasFileExtension(o.format==ExportFormat::wav?"wav":"flac"))
+        throw std::invalid_argument("export file extension does not match format");
+    if(fs::exists(fs::symlink_status(destination))) throw std::runtime_error("export destination already exists");
+    if(impl_->clips.empty()) throw std::logic_error("nothing to export");
+    double end=0;
+    for(const auto& [id,clip]:impl_->clips) end=std::max(end,clip->getPosition().getEnd().inSeconds());
+    if(end<=0 || tp(end+o.tailSeconds)>te::Edit::getMaximumEditEnd()) throw std::invalid_argument("invalid export time range");
+    juce::TemporaryFile temp(dest);
+    te::Renderer::Parameters params(edit);
+    params.destFile=temp.getFile();
+    auto& formats=impl_->engine.getAudioFileFormatManager();
+    params.audioFormat=o.format==ExportFormat::wav?formats.getWavFormat():formats.getFlacFormat();
+    if(!params.audioFormat) throw std::runtime_error("export format unavailable");
+    params.tracksToDo=te::toBitSet(te::getAllTracks(edit));
+    params.time={tp(0),tp(end+o.tailSeconds)};
+    params.sampleRateForAudio=o.sampleRate; params.bitDepth=o.bitDepth;
+    params.canRenderInMono=o.mono; params.mustRenderInMono=o.mono;
+    params.usePlugins=true; params.useMasterPlugins=true;
+    params.shouldNormalise=o.normalize; params.normaliseToLevelDb=-1.f;
+    params.quality=o.format==ExportFormat::flac?5:0;
+    params.checkNodesForAudio=false;
+    auto rendered=te::Renderer::renderToFile("Export",params);
+    if(!rendered.existsAsFile()) throw std::runtime_error("audio export failed");
+    #ifdef _WIN32
+    const fs::path renderedPath(rendered.getFullPathName().toWideCharPointer());
+#else
+    const fs::path renderedPath(rendered.getFullPathName().toStdString());
+#endif
+    const auto info=inspectAudio(renderedPath);
+    if(info.sampleRate!=o.sampleRate || info.channels!=(o.mono?1u:2u) || info.bitDepth!=static_cast<unsigned>(o.bitDepth))
+        throw std::runtime_error("export format verification failed");
+    // Publish without clobbering an existing path, including a concurrent export.
+    fs::copy_file(renderedPath,destination,fs::copy_options::none);
 }
 void TracktionSession::loadProject(const Project& project, const std::filesystem::path& file) {
     if (project.recording() || impl_->recordingProject) throw std::logic_error("finish performance before loading studio");

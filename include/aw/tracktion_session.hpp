@@ -3,6 +3,7 @@
 #include "aw/project.hpp"
 #include "aw/beat_grid.hpp"
 #include "aw/project_store.hpp"
+#include "aw/media.hpp"
 #include <memory>
 
 namespace aw {
@@ -17,6 +18,14 @@ public:
     TracktionSession& operator=(const TracktionSession&) = delete;
 
     double audioDuration(const std::filesystem::path& file);
+    AudioInfo inspectAudio(const std::filesystem::path&);
+    // Synchronous, bounded source peak cache; call outside the audio callback.
+    Waveform waveform(const std::filesystem::path&, std::size_t bins=1024);
+    Id importAudio(Project&, Id track, const std::filesystem::path&, double start=0);
+    Id importPad(Project&, const std::filesystem::path&, PadMode=PadMode::oneShot);
+    std::size_t relinkMedia(Project&, const std::filesystem::path& previous, const std::filesystem::path& replacement);
+    // Offline export of the loaded Studio arrangement; never overwrites a file.
+    void exportAudio(const std::filesystem::path&, const ExportOptions& = {});
     // Rebuilds a stopped arrangement from the shared project. Not a live update API.
     void loadProject(const Project&, const std::filesystem::path& editFile);
     // Load sample buffers and attach live processors to each pad track.

@@ -81,9 +81,29 @@
   timer on request; the caller must keep the project alive. Active
   recordings recover in-progress loop/hold lengths at the transport clock
   without stopping the recording. Pending future pad launches are not saved.
-  Native UI, media relocation, and session-only metronome/quantization
+  Native UI and session-only metronome/quantization
   preferences are not part of the format yet.
 - The Windows workflow builds actual Tracktion and runs model, pad DSP, beat grid and
   hosted audio tests. The hosted test sends generated non-musical PCM through
   the engine and verifies audition, loop, mute, recording, Studio save, quantization, effects and click-track
   output with no physical audio device. This is not a physical-device latency test.
+- Media inspection exposes decoded duration, sample rate, channels and bit
+  depth. Import uses decoded duration and the source filename. ProjectMedia
+  lists missing sources and replaces every matching pad/clip reference
+  transactionally after validating the replacement duration. Sources remain
+  external; relinking does not copy files. Reload the stopped arrangement
+  after import or relinking.
+- Source waveform generation uses bounded chunked decoding with signed
+  min/max peaks across channels (up to 8192 bins), and a 16-entry cache keyed
+  by normalized path, file size, modification time and bin count. It is
+  synchronous, not suitable for the real-time callback; peaks do not include
+  clip fades, time stretching or effects. The eventual UI can schedule
+  inspection separately from the audio callback.
+- Studio export uses Tracktion's offline renderer with track effects, clip
+  settings and master volume. WAV/FLAC support 16/24-bit PCM, 44.1/48/96 kHz,
+  mono/stereo, optional peak normalization to -1 dBFS and a fixed 0–30 second
+  tail. Load the current arrangement and stop playback first. A temporary
+  render is checked before copying to a new destination (no overwrite).
+  Final copy is not crash-atomic; a failed storage write can leave an
+  incomplete destination. Export is synchronous and has no cancellation UI.
+  The hosted test checks actual WAV/FLAC metadata and non-silent WAV output.

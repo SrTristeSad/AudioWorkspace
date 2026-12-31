@@ -206,7 +206,41 @@ void livePadTest() {
     require(std::abs(aw::ProjectStore::load(projectFile).clipInfo(edClip).gain-.42)>.01,
             "automatic recovery overwrote manual save");
     session.disableAutosave();
-    std::cout << "Hosted live pad playback, recording, quantization, metronome, track effects, timeline edits and recovery passed\n";
+    const auto sourceInfo=session.inspectAudio(wav);
+    require(sourceInfo.channels==1 && sourceInfo.sampleRate==48000 && std::abs(sourceInfo.seconds-.1)<1e-6,"source info incorrect");
+    const auto peaks=session.waveform(wav,10);
+    require(peaks.peaks.size()==10,"waveform bin count incorrect");
+    for(const auto& peak:peaks.peaks)
+        require(std::abs(peak.minimum-.125f)<1e-5 && std::abs(peak.maximum-.125f)<1e-5,"waveform peak incorrect");
+    aw::Project mix;
+    const auto mixTrack=mix.addTrack("Export");
+    const auto mixClip=session.importAudio(mix,mixTrack,wav);
+    session.importPad(mix,wav);
+    const auto moved=folder/"moved.wav";
+    fs::copy_file(wav,moved);
+    require(session.relinkMedia(mix,wav,moved)==2,"media relink count mismatch");
+    require(mix.clipInfo(mixClip).source==moved,"clip not relinked");
+    session.loadProject(mix,folder/"mix.tracktionedit");
+    session.setMetronome(false);
+    aw::ExportOptions opts; opts.bitDepth=16;
+    const auto output=folder/"mix.wav";
+    session.exportAudio(output,opts);
+    const auto rendered=session.inspectAudio(output);
+    require(rendered.channels==2 && rendered.bitDepth==16 && rendered.sampleRate==48000
+        && std::abs(rendered.seconds-.1)<.015,"rendered WAV metadata incorrect");
+    const auto wave=session.waveform(output,10);
+    require(std::any_of(wave.peaks.begin(),wave.peaks.end(),[](auto v){return std::abs(v.maximum)>.005f;}),
+        "rendered WAV silent");
+    bool overwriteRejected=false;
+    try { session.exportAudio(output,opts); } catch(const std::exception&) { overwriteRejected=true; }
+    require(overwriteRejected,"existing export overwritten");
+    opts.format=aw::ExportFormat::flac; opts.bitDepth=24; opts.mono=true; opts.tailSeconds=.1;
+    const auto flac=folder/"mix.flac";
+    session.exportAudio(flac,opts);
+    const auto compact=session.inspectAudio(flac);
+    require(compact.channels==1 && compact.sampleRate==48000 && compact.bitDepth==24
+        && std::abs(compact.seconds-.2)<.015,"rendered FLAC metadata incorrect");
+    std::cout << "Hosted live pad playback, recording, quantization, metronome, track effects, timeline edits, recovery, media and export passed\n";
 }
 }
 
