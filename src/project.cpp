@@ -4,6 +4,8 @@
 #include <cmath>
 #include <stdexcept>
 #include <utility>
+#include <unordered_set>
+#include <limits>
 
 namespace aw {
 namespace {
@@ -35,6 +37,57 @@ Track& Project::containing(Id id) {
 Clip& Project::clip(Id id) {
     for (auto& c : containing(id).clips) if (c.id == id) return c;
     throw std::out_of_range("unknown clip");
+}
+ProjectState Project::snapshot() const {
+    require(!recording_,"finish recording before snapshot");
+    return {nextId_,bpm_,masterGain_,tracks_,pads_};
+}
+ProjectState Project::recoverySnapshot(double projectTime) const {
+    nonnegative(projectTime);
+    if (!recording_) return snapshot();
+    Project copy=*this;
+    copy.finishPerformance(std::max(lastTime_,projectTime));
+    return copy.snapshot();
+}
+void Project::restore(ProjectState s) {
+    require(!recording_,"finish recording before restore");
+    require(std::isfinite(s.bpm) && s.bpm>=20 && s.bpm<=400,"invalid project BPM");
+    validGain(s.masterGain);
+    std::unordered_set<Id> ids;
+    std::unordered_map<Id,const Track*> tracks;
+    std::unordered_map<Id,const Pad*> pads;
+    auto unique=[&](Id id) {
+        require(id!=0 && id<s.nextId && ids.insert(id).second,"invalid or duplicate project ID");
+    };
+    require(s.nextId>0 && s.nextId<std::numeric_limits<Id>::max(),"invalid next ID");
+    for (const auto& t:s.tracks) {
+        unique(t.id); tracks.emplace(t.id,&t); validGain(t.gain);
+        for (const auto& c:t.clips) {
+            unique(c.id); require(!c.source.empty(),"missing clip source");
+            nonnegative(c.start); positive(c.duration); nonnegative(c.sourceOffset); positive(c.sourceDuration);
+            validGain(c.gain); nonnegative(c.fadeIn); nonnegative(c.fadeOut);
+            require(std::isfinite(c.start+c.duration) && std::isfinite(c.speed)
+                && c.speed>=.25 && c.speed<=4 && std::isfinite(c.pan) && c.pan>=-1 && c.pan<=1
+                && c.fadeIn+c.fadeOut<=c.duration+1e-9,"invalid clip geometry");
+            require(c.sourceOffset<c.sourceDuration &&
+                (c.loop || c.sourceOffset+c.duration*c.speed<=c.sourceDuration+1e-8),"clip outside source");
+        }
+        for (const auto& e:t.effects) { unique(e.id); validateEffect(e.settings); }
+    }
+    for (const auto& p:s.pads) {
+        unique(p.id); pads.emplace(p.id,&p); positive(p.duration); validGain(p.gain);
+        require(!p.source.empty() && p.colour<=0xffffff &&
+            (p.mode==PadMode::oneShot || p.mode==PadMode::loop || p.mode==PadMode::hold),"invalid pad");
+        auto t=tracks.find(p.track);
+        require(t!=tracks.end() && t->second->pad==p.id,"invalid pad track link");
+    }
+    for (const auto& t:s.tracks) if (t.pad) {
+        auto p=pads.find(*t.pad);
+        require(p!=pads.end() && p->second->track==t.id,"invalid track pad link");
+    }
+    nextId_=s.nextId; bpm_=s.bpm; masterGain_=s.masterGain;
+    tracks_=std::move(s.tracks); pads_=std::move(s.pads);
+    active_.clear(); lastTime_=0;
 }
 void Project::setBpm(double v) {
     require(std::isfinite(v) && v >= 20 && v <= 400, "BPM outside [20, 400]");

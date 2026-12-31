@@ -35,7 +35,7 @@
   each hosted audio block; this is not sample-accurate or a hard latency bound.
   The pending queue holds 1024 launches, independent of the pad count.
   One-shot clips retain full duration even on early stop. Undo/redo, waveform
-  cache, complete persistence, native UI, tempo-following loops and physical-device
+  cache, native UI, tempo-following loops and physical-device
   latency characterization remain.
 - Each track stores an ordered, non-destructive chain of native Tracktion
   effects with stable IDs: four-band EQ (frequency/gain/Q), compressor
@@ -60,6 +60,29 @@
   not yet through live UI gestures. The adapter checks native clip geometry
   (speed, offset, duration and start), including conversion from source seconds
   to playback seconds. Native edit save retains the resulting clip settings.
+- The editable project format (.awproj, version 1) stores IDs, BPM, master
+  gain, pad metadata, track gain/mute, clip geometry, speeds/fades/pan and
+  ordered effect settings. Original audio is referenced by absolute UTF-8
+  paths, not embedded. Loading validates checksums, numeric ranges, IDs and
+  bidirectional pad/track links before replacing a document. Missing audio
+  can still be inspected in the model; playback requires the source.
+- Manual and recovery writes use a sibling temporary file, file flush and
+  same-volume atomic replacement (Windows MoveFileEx / POSIX rename).
+  Recovery is stored separately as .awproj.autosave. The application must
+  offer recovery/discard before enabling autosave for an existing recovery.
+  Single-writer document usage is expected; no guarantee against faulty
+  storage or simultaneous writers.
+- ProjectHistory groups edits with begin/commit/cancel, including a whole
+  performance recording; undo/redo restores metadata snapshots (32 steps
+  by default, configurable to 256). Audio buffers are not copied. Reload
+  the stopped engine arrangement after history restores. History itself is
+  session-only, not persisted. ProjectAutosave checks for changes every 30s
+  by default. TracktionSession enables its independent message-thread
+  timer on request; the caller must keep the project alive. Active
+  recordings recover in-progress loop/hold lengths at the transport clock
+  without stopping the recording. Pending future pad launches are not saved.
+  Native UI, media relocation, and session-only metronome/quantization
+  preferences are not part of the format yet.
 - The Windows workflow builds actual Tracktion and runs model, pad DSP, beat grid and
   hosted audio tests. The hosted test sends generated non-musical PCM through
   the engine and verifies audition, loop, mute, recording, Studio save, quantization, effects and click-track

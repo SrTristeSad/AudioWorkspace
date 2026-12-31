@@ -22,6 +22,7 @@ struct Clip {
     // Timeline times are seconds; sourceOffset/sourceDuration use original-file seconds.
     double speed{1.0};
     bool preservePitch{false};
+    bool operator==(const Clip&) const = default;
 };
 
 struct Track {
@@ -32,6 +33,7 @@ struct Track {
     bool muted{};
     std::vector<Clip> clips;
     std::vector<TrackEffect> effects;
+    bool operator==(const Track&) const = default;
 };
 
 struct Pad {
@@ -42,6 +44,15 @@ struct Pad {
     double gain{1.0};
     PadMode mode{PadMode::oneShot};
     std::uint32_t colour{0x516a87};
+    bool operator==(const Pad&) const = default;
+};
+
+struct ProjectState {
+    Id nextId{1};
+    double bpm{120}, masterGain{1};
+    std::vector<Track> tracks;
+    std::vector<Pad> pads;
+    bool operator==(const ProjectState&) const = default;
 };
 
 // Single editable project: Performance and Studio share these objects.
@@ -54,6 +65,12 @@ public:
     double masterGain() const noexcept { return masterGain_; }
     bool recording() const noexcept { return recording_; }
 
+    // Snapshot is an editable document, never an audio buffer.
+    ProjectState snapshot() const;
+    // Finalise active clips on a copy; never stop the original recording.
+    ProjectState recoverySnapshot(double projectTime) const;
+    // Validate before replacing this document, and never replace active recording.
+    void restore(ProjectState);
     void setBpm(double bpm);
     void setMasterGain(double gain);
     Id addTrack(std::string name);

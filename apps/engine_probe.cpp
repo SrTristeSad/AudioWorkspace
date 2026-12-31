@@ -192,7 +192,21 @@ void livePadTest() {
     }
     require(audible>.005f,"edited loop playback did not reach output");
     session.stop();
-    std::cout << "Hosted live pad playback, recording, quantization, metronome, track effects and timeline edits passed\n";
+    // Recovery timer uses the message thread and saves the editable model,
+    // independent of the generated Tracktion edit file.
+    const auto projectFile=folder/"timeline.awproj";
+    aw::ProjectStore::save(edits,projectFile);
+    session.enableAutosave(edits,projectFile,std::chrono::seconds(1));
+    require(aw::ProjectStore::hasRecovery(projectFile),"initial recovery missing");
+    edits.setClipGain(edClip,.42);
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(2300);
+    require(session.autosaveError().empty(),"automatic recovery failed");
+    require(std::abs(aw::ProjectStore::recover(projectFile).clipInfo(edClip).gain-.42)<1e-9,
+            "automatic recovery did not store change");
+    require(std::abs(aw::ProjectStore::load(projectFile).clipInfo(edClip).gain-.42)>.01,
+            "automatic recovery overwrote manual save");
+    session.disableAutosave();
+    std::cout << "Hosted live pad playback, recording, quantization, metronome, track effects, timeline edits and recovery passed\n";
 }
 }
 

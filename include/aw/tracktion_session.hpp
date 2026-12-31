@@ -2,6 +2,7 @@
 #pragma once
 #include "aw/project.hpp"
 #include "aw/beat_grid.hpp"
+#include "aw/project_store.hpp"
 #include <memory>
 
 namespace aw {
@@ -38,6 +39,11 @@ public:
     // Hosted mode uses stereo 48 kHz, 256-frame blocks (no hardware).
     void processHostedBlock(float* left, float* right, int frames);
     bool save(const std::filesystem::path& editFile);
+    // Metadata recovery (separate from the native Tracktion edit). The project
+    // must outlive the timer; disable before destroying or replacing it.
+    void enableAutosave(Project&, const std::filesystem::path&, std::chrono::seconds interval=std::chrono::seconds(30));
+    void disableAutosave();
+    std::string autosaveError() const;
     void play();
     void stop();
     void seek(double seconds);

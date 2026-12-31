@@ -139,6 +139,26 @@ struct TracktionSession::Impl : private juce::Timer {
     struct BoundEffect { Id track; te::Plugin::Ptr plugin; EffectSettings settings; };
     std::unordered_map<Id, BoundEffect> effects;
     const Project* loadedProject{};
+    struct RecoveryTimer : juce::Timer {
+        Impl& owner;
+        explicit RecoveryTimer(Impl& impl):owner(impl){}
+        void timerCallback() override { owner.runAutosave(); }
+    } recoveryTimer{*this};
+    std::unique_ptr<ProjectAutosave> autosave;
+    Project* autosaveProject{};
+    std::string recoveryError;
+    void disableAutosave() {
+        recoveryTimer.stopTimer(); autosave.reset(); autosaveProject=nullptr;
+    }
+    void runAutosave() {
+        if (!autosave || !autosaveProject) return;
+        try {
+            std::optional<double> time;
+            if (autosaveProject->recording()) time=clock();
+            autosave->tick(*autosaveProject,ProjectAutosave::Clock::now(),time);
+            recoveryError.clear();
+        } catch (const std::exception& e) { recoveryError=e.what(); }
+    }
     struct LivePad {
         Pad snapshot;
         PadPlaybackPlugin* plugin{};
@@ -167,7 +187,7 @@ struct TracktionSession::Impl : private juce::Timer {
             dm.dispatchPendingUpdates();
         }
     }
-    ~Impl() override { stopTimer(); }
+    ~Impl() override { stopTimer(); disableAutosave(); }
     void startDispatch() { if (!hosted) startTimer(5); }
     void stopDispatch() { stopTimer(); }
     void timerCallback() override {
@@ -242,6 +262,7 @@ struct TracktionSession::Impl : private juce::Timer {
 TracktionSession::TracktionSession(AudioMode mode) : impl_(std::make_unique<Impl>(mode)) {}
 TracktionSession::~TracktionSession() {
     impl_->stopDispatch();
+    impl_->disableAutosave();
     if (impl_->edit) impl_->edit->getTransport().stop(false, true);
     impl_->clips.clear(); impl_->effects.clear(); impl_->pads.clear(); impl_->edit.reset();
     if (impl_->hosted) {
@@ -348,7 +369,9 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
     impl_->clips.clear(); impl_->effects.clear(); impl_->tracks.clear(); impl_->pads.clear(); impl_->preparedProject = nullptr;
     impl_->edit = std::move(edit);
     impl_->tracks = std::move(newTracks); impl_->clips = std::move(newClips);
-    impl_->effects = std::move(newEffects); impl_->loadedProject = &project;
+    impl_->effects = std::move(newEffects);
+    if (impl_->autosaveProject && impl_->autosaveProject!=&project) impl_->disableAutosave();
+    impl_->loadedProject = &project;
     impl_->tempo = project.bpm();
 }
 void TracktionSession::preparePerformance(const Project& project, const std::filesystem::path& file) {
@@ -439,6 +462,18 @@ void TracktionSession::processHostedBlock(float* left, float* right, int frames)
     juce::MidiBuffer midi;
     impl_->engine.getDeviceManager().getHostedAudioDeviceInterface().processBlock(buffer,midi);
 }
+void TracktionSession::enableAutosave(Project& project,const std::filesystem::path& file,std::chrono::seconds interval) {
+    if (impl_->loadedProject!=&project) throw std::logic_error("load the same project first");
+    if (ProjectStore::hasRecovery(file)) throw std::logic_error("resolve existing recovery before enabling autosave");
+    auto service=std::make_unique<ProjectAutosave>(file,interval);
+    impl_->disableAutosave();
+    impl_->autosave=std::move(service); impl_->autosaveProject=&project;
+    impl_->recoveryError.clear();
+    impl_->runAutosave();
+    impl_->recoveryTimer.startTimer(1000);
+}
+void TracktionSession::disableAutosave() { impl_->disableAutosave(); }
+std::string TracktionSession::autosaveError() const { return impl_->recoveryError; }
 bool TracktionSession::save(const std::filesystem::path& file) {
     if (impl_->preparedProject) throw std::logic_error("load studio arrangement before saving");
     return te::EditFileOperations(impl_->getEdit()).writeToFile(fileFor(file), false);
