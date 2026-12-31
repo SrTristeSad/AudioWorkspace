@@ -35,7 +35,7 @@ void Project::setBpm(double v) {
 void Project::setMasterGain(double v) { validGain(v); masterGain_ = v; }
 Id Project::addTrack(std::string name) {
     auto id = newId();
-    tracks_.push_back({id, std::move(name), std::nullopt, 1.0, false, {}});
+    tracks_.push_back({id, std::move(name), std::nullopt, 1.0, false, {}, {}});
     return id;
 }
 Id Project::addPad(std::string name, std::filesystem::path source, double seconds, PadMode mode) {
@@ -72,6 +72,42 @@ void Project::eraseTrack(Id id) {
     (void) track(id);
     std::erase_if(pads_, [id](auto& p) { return p.track == id; });
     std::erase_if(tracks_, [id](auto& t) { return t.id == id; });
+}
+Id Project::addTrackEffect(Id tid, EffectSettings settings, bool enabled) {
+    require(!recording_, "finish recording before changing effect chain");
+    validateEffect(settings);
+    auto& t=track(tid);
+    auto id=newId();
+    t.effects.push_back({id,std::move(settings),enabled});
+    return id;
+}
+const TrackEffect& Project::trackEffect(Id tid, Id eid) const {
+    for (const auto& t:tracks_) if (t.id==tid)
+        for (const auto& e:t.effects) if (e.id==eid) return e;
+    throw std::out_of_range("unknown track effect");
+}
+void Project::configureTrackEffect(Id tid, Id eid, EffectSettings settings, bool enabled) {
+    validateEffect(settings);
+    for (auto& e:track(tid).effects) if (e.id==eid) {
+        require(e.settings.index()==settings.index(),"effect type cannot change");
+        e.settings=std::move(settings); e.enabled=enabled; return;
+    }
+    throw std::out_of_range("unknown track effect");
+}
+void Project::moveTrackEffect(Id tid, Id eid, std::size_t index) {
+    require(!recording_, "finish recording before changing effect chain");
+    auto& chain=track(tid).effects;
+    require(index<chain.size(),"effect index outside chain");
+    auto it=std::find_if(chain.begin(),chain.end(),[&](const auto& e){return e.id==eid;});
+    if (it==chain.end()) throw std::out_of_range("unknown track effect");
+    auto from=static_cast<std::size_t>(it-chain.begin());
+    if (from<index) std::rotate(it,it+1,chain.begin()+index+1);
+    else if (from>index) std::rotate(chain.begin()+index,it,it+1);
+}
+void Project::eraseTrackEffect(Id tid, Id eid) {
+    require(!recording_, "finish recording before changing effect chain");
+    (void)trackEffect(tid,eid);
+    std::erase_if(track(tid).effects,[&](const auto& e){return e.id==eid;});
 }
 void Project::setClipGain(Id id, double gain) { validGain(gain); clip(id).gain = gain; }
 void Project::moveClip(Id id, double start) {

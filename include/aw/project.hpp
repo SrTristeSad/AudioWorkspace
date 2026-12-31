@@ -1,5 +1,6 @@
 #pragma once
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "aw/track_effect.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -27,6 +28,7 @@ struct Track {
     double gain{1.0};
     bool muted{};
     std::vector<Clip> clips;
+    std::vector<TrackEffect> effects;
 };
 
 struct Pad {
@@ -61,6 +63,11 @@ public:
     void setTrackGain(Id track, double gain);
     void muteTrack(Id track, bool mute);
     void eraseTrack(Id track);
+    Id addTrackEffect(Id track, EffectSettings, bool enabled = true);
+    const TrackEffect& trackEffect(Id track, Id effect) const;
+    void configureTrackEffect(Id track, Id effect, EffectSettings, bool enabled);
+    void moveTrackEffect(Id track, Id effect, std::size_t newIndex);
+    void eraseTrackEffect(Id track, Id effect);
     void setClipGain(Id clip, double gain);
     void moveClip(Id clip, double start);
     Id duplicateClip(Id clip);

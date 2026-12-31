@@ -43,6 +43,26 @@ int main() {
         bool rejected = false;
         try { p.setMasterGain(2); } catch(const std::invalid_argument&) { rejected = true; }
         check(rejected, "invalid gain rejected");
+        auto eq=p.addTrackEffect(base,Equalizer{});
+        auto delay=p.addTrackEffect(base,Delay{});
+        auto comp=p.addTrackEffect(base,Compressor{});
+        p.moveTrackEffect(base,comp,0);
+        check(p.tracks()[0].effects[0].id==comp && p.tracks()[0].effects[1].id==eq,"effect ordering");
+        p.configureTrackEffect(base,delay,Delay{500,-18,.5f},false);
+        check(!p.trackEffect(base,delay).enabled && std::get<Delay>(p.trackEffect(base,delay).settings).milliseconds==500,
+              "effect settings and bypass");
+        p.eraseTrackEffect(base,eq);
+        check(p.tracks()[0].effects.size()==2 && p.tracks()[1].effects.empty(),"effect track isolation");
+        rejected=false;
+        try { p.configureTrackEffect(base,delay,Pitch{},true); } catch(const std::invalid_argument&) { rejected=true; }
+        check(rejected,"effect type mismatch rejected");
+        rejected=false;
+        try { p.addTrackEffect(base,Delay{0,-12,.5f}); } catch(const std::invalid_argument&) { rejected=true; }
+        check(rejected,"invalid delay rejected");
+        rejected=false;
+        try { p.addTrackEffect(base,Pitch{25}); } catch(const std::invalid_argument&) { rejected=true; }
+        check(rejected,"invalid pitch rejected");
+        validateEffect(Reverb{});
         std::cout << "All project tests passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

@@ -37,7 +37,19 @@
   One-shot clips retain full duration even on early stop. Undo/redo, waveform
   cache, complete persistence, native UI, tempo stretching and physical-device
   latency characterization remain.
+- Each track stores an ordered, non-destructive chain of native Tracktion
+  effects with stable IDs: four-band EQ (frequency/gain/Q), compressor
+  (threshold/ratio/attack/release/makeup), reverb (room/damping/mix/width),
+  delay (time/feedback/mix) and pitch shift (semitones, SoundTouch).
+  Effect chains precede track volume; live pads are inserted before effects.
+  Effects are independent across tracks, can be bypassed, and are saved in
+  native Studio edits. Model add/remove/reorder operations require reloading
+  the stopped arrangement; existing parameter and bypass controls use
+  `setTrackEffect` to update the model and native plugin together.
+  Delay time changes require rebuilding so increasing delay length does not
+  allocate in the audio callback. Full project metadata persistence and UI
+  controls remain future work. Pitch shifting may introduce algorithm latency.
 - The Windows workflow builds actual Tracktion and runs model, pad DSP, beat grid and
   hosted audio tests. The hosted test sends generated non-musical PCM through
-  the engine and verifies audition, loop, mute, recording, Studio save, quantization and click-track
+  the engine and verifies audition, loop, mute, recording, Studio save, quantization, effects and click-track
   output with no physical audio device. This is not a physical-device latency test.

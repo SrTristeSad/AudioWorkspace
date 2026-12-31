@@ -42,6 +42,9 @@ public:
     void stop();
     void seek(double seconds);
     double position() const;
+    // Update an existing effect and model together; structural edits (and delay
+    // time changes) require rebuilding the stopped arrangement.
+    void setTrackEffect(Project&, Id track, Id effect, EffectSettings, bool enabled);
     void setTrackGain(Id, double gain);
     void setTrackMute(Id, bool mute);
     void setClipGain(Id, double gain);

@@ -8,6 +8,8 @@
 #include <fstream>
 #include <chrono>
 #include <string_view>
+#include <iterator>
+#include <string>
 #include <stdexcept>
 
 namespace {
@@ -106,7 +108,61 @@ void livePadTest() {
     pump(40);
     require(pump(150)<.001f,"metronome did not switch off");
     session.stop();
-    std::cout << "Hosted live pad playback, recording, quantization and metronome passed\n";
+    // Real signal through native track effects, independent of other tracks.
+    aw::Project fx;
+    auto loopPad=fx.addPad("Compressor test",wav,.1,aw::PadMode::loop);
+    auto fxTrack=fx.pads().front().track;
+    aw::Compressor compressor{0,3,10,100,6};
+    auto comp=fx.addTrackEffect(fxTrack,compressor,false);
+    session.preparePerformance(fx,folder/"effects.tracktionedit");
+    session.setQuantization(aw::Quantization::off);
+    session.pressPad(fx,loopPad);
+    pump(12);
+    const auto dry=pump(16);
+    require(dry>.005f,"effect test dry signal missing");
+    session.setTrackEffect(fx,fxTrack,comp,compressor,true);
+    pump(12);
+    require(pump(16)>dry*1.5f,"native compressor makeup gain not audible");
+    session.setTrackEffect(fx,fxTrack,comp,compressor,false);
+    pump(12);
+    require(std::abs(pump(16)-dry)<dry*.15f,"effect bypass did not restore dry signal");
+    session.stop();
+
+    aw::Project echo;
+    auto echoPad=echo.addPad("Echo test",wav,.1);
+    auto echoTrack=echo.pads().front().track;
+    auto delay=echo.addTrackEffect(echoTrack,aw::Delay{250,-30,1});
+    session.preparePerformance(echo,folder/"echo.tracktionedit");
+    session.pressPad(echo,echoPad);
+    require(pump(20)<.001f,"wet-only delay leaked dry signal");
+    require(pump(70)>.005f,"native delay did not produce an echo");
+    bool rejected=false;
+    try { session.setTrackEffect(echo,echoTrack,delay,aw::Delay{500,-30,1},true); }
+    catch(const std::logic_error&) { rejected=true; }
+    require(rejected,"delay time change must rebuild safely");
+    session.stop();
+
+    // Load all five actual plugins into a Studio edit and save native states.
+    aw::Project native;
+    auto tid=native.importBacking(wav,.1);
+    native.addTrackEffect(tid,aw::Equalizer{});
+    native.addTrackEffect(tid,aw::Compressor{});
+    native.addTrackEffect(tid,aw::Reverb{});
+    native.addTrackEffect(tid,aw::Delay{});
+    native.addTrackEffect(tid,aw::Pitch{3},false);
+    auto effectFile=folder/"native-effects.tracktionedit";
+    session.loadProject(native,effectFile);
+    require(session.save(effectFile),"effect chain save failed");
+    require(std::filesystem::file_size(effectFile)>0,"effect edit file empty");
+    std::ifstream saved(effectFile,std::ios::binary);
+    std::string xml((std::istreambuf_iterator<char>(saved)),{});
+    std::size_t offset=0;
+    for (auto type:{"4bandEq","compressor","reverb","delay","pitchShifter"}) {
+        auto found=xml.find(std::string("type=\"")+type+"\"",offset);
+        require(found!=std::string::npos,"native effect missing or out of order in saved edit");
+        offset=found+1;
+    }
+    std::cout << "Hosted live pad playback, recording, quantization, metronome and track effects passed\n";
 }
 }
 

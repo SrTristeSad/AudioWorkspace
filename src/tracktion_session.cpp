@@ -5,6 +5,7 @@
 #include <limits>
 #include <exception>
 #include <utility>
+#include <type_traits>
 #include <tracktion_engine/tracktion_engine.h>
 #include <cmath>
 #include <stdexcept>
@@ -27,6 +28,55 @@ float gainDb(double gain) {
 }
 auto tp(double seconds) { return te::TimePosition::fromSeconds(seconds); }
 auto td(double seconds) { return te::TimeDuration::fromSeconds(seconds); }
+
+const char* effectType(const EffectSettings& settings) {
+    return std::visit([](const auto& v) {
+        using T=std::decay_t<decltype(v)>;
+        if constexpr(std::is_same_v<T,Equalizer>) return te::EqualiserPlugin::xmlTypeName;
+        else if constexpr(std::is_same_v<T,Compressor>) return te::CompressorPlugin::xmlTypeName;
+        else if constexpr(std::is_same_v<T,Reverb>) return te::ReverbPlugin::xmlTypeName;
+        else if constexpr(std::is_same_v<T,Delay>) return te::DelayPlugin::xmlTypeName;
+        else return te::PitchShiftPlugin::xmlTypeName;
+    },settings);
+}
+void applyEffect(te::Plugin& plugin,const EffectSettings& settings,bool enabled) {
+    validateEffect(settings);
+    std::visit([&](const auto& v) {
+        using T=std::decay_t<decltype(v)>;
+        if constexpr(std::is_same_v<T,Equalizer>) {
+            auto& p=dynamic_cast<te::EqualiserPlugin&>(plugin);
+            const auto& b=v.bands;
+            p.setLowFreq(b[0].frequency); p.setLowGain(b[0].gainDb); p.setLowQ(b[0].q);
+            p.setMidFreq1(b[1].frequency); p.setMidGain1(b[1].gainDb); p.setMidQ1(b[1].q);
+            p.setMidFreq2(b[2].frequency); p.setMidGain2(b[2].gainDb); p.setMidQ2(b[2].q);
+            p.setHighFreq(b[3].frequency); p.setHighGain(b[3].gainDb); p.setHighQ(b[3].q);
+        } else if constexpr(std::is_same_v<T,Compressor>) {
+            auto& p=dynamic_cast<te::CompressorPlugin&>(plugin);
+            p.setThreshold(std::pow(10.f,v.thresholdDb/20.f));
+            p.setRatio(1.f/v.ratio); // Tracktion uses the inverse slope.
+            p.attackMs.setParameter(v.attackMs,juce::sendNotification);
+            p.releaseMs.setParameter(v.releaseMs,juce::sendNotification);
+            p.outputDb.setParameter(v.makeupDb,juce::sendNotification);
+        } else if constexpr(std::is_same_v<T,Reverb>) {
+            auto& p=dynamic_cast<te::ReverbPlugin&>(plugin);
+            p.setRoomSize(v.room); p.setDamp(v.damping); p.setWidth(v.width);
+            // JUCE's internal wet/dry scaling is 3 and 2.
+            p.setWet(v.mix/3.f); p.setDry((1.f-v.mix)/2.f);
+        } else if constexpr(std::is_same_v<T,Delay>) {
+            auto& p=dynamic_cast<te::DelayPlugin&>(plugin);
+            if (p.lengthMs.get()!=v.milliseconds) p.lengthMs=v.milliseconds;
+            p.feedbackDb->setParameter(v.feedbackDb,juce::sendNotification);
+            p.mixProportion->setParameter(v.mix,juce::sendNotification);
+        } else if constexpr(std::is_same_v<T,Pitch>) {
+            auto& p=dynamic_cast<te::PitchShiftPlugin&>(plugin);
+            const auto mode=te::TimeStretcher::checkModeIsAvailable(te::TimeStretcher::soundtouchBetter);
+            if (mode==te::TimeStretcher::disabled) throw std::runtime_error("pitch backend unavailable");
+            if (p.mode.get()!=static_cast<int>(mode)) p.mode=static_cast<int>(mode);
+            p.semitones->setParameter(v.semitones,juce::sendNotification);
+        }
+    },settings);
+    plugin.setEnabled(enabled);
+}
 
 class SessionBehaviour final : public te::EngineBehaviour {
 public:
@@ -86,6 +136,9 @@ struct TracktionSession::Impl : private juce::Timer {
     std::unique_ptr<te::Edit> edit;
     std::unordered_map<Id, te::AudioTrack*> tracks;
     std::unordered_map<Id, te::WaveAudioClip::Ptr> clips;
+    struct BoundEffect { Id track; te::Plugin::Ptr plugin; EffectSettings settings; };
+    std::unordered_map<Id, BoundEffect> effects;
+    const Project* loadedProject{};
     struct LivePad {
         Pad snapshot;
         PadPlaybackPlugin* plugin{};
@@ -190,7 +243,7 @@ TracktionSession::TracktionSession(AudioMode mode) : impl_(std::make_unique<Impl
 TracktionSession::~TracktionSession() {
     impl_->stopDispatch();
     if (impl_->edit) impl_->edit->getTransport().stop(false, true);
-    impl_->clips.clear(); impl_->pads.clear(); impl_->edit.reset();
+    impl_->clips.clear(); impl_->effects.clear(); impl_->pads.clear(); impl_->edit.reset();
     if (impl_->hosted) {
         auto& dm = impl_->engine.getDeviceManager();
         dm.deviceManager.closeAudioDevice();
@@ -224,6 +277,7 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
 
     std::unordered_map<Id, te::AudioTrack*> newTracks;
     std::unordered_map<Id, te::WaveAudioClip::Ptr> newClips;
+    std::unordered_map<Id, Impl::BoundEffect> newEffects;
     auto audioTracks = te::getAudioTracks(*edit);
     for (std::size_t i = 0; i < project.tracks().size(); ++i) {
         const auto& model = project.tracks()[i];
@@ -232,6 +286,16 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
         target->setMute(model.muted);
         if (auto* v = target->getVolumePlugin()) v->setVolumeDb(gainDb(model.gain));
         newTracks.emplace(model.id, target);
+        int effectIndex=0;
+        for (const auto& effect:model.effects) {
+            auto plugin=edit->getPluginCache().createNewPlugin(effectType(effect.settings),{});
+            if (!plugin) throw std::runtime_error("cannot create native track effect");
+            applyEffect(*plugin,effect.settings,effect.enabled);
+            target->pluginList.insertPlugin(plugin,effectIndex++,nullptr);
+            if (!target->pluginList.contains(plugin.get()))
+                throw std::runtime_error("cannot insert native track effect");
+            newEffects.emplace(effect.id,Impl::BoundEffect{model.id,plugin,effect.settings});
+        }
         for (const auto& c : model.clips) {
             const double initialLength = c.loop ? c.sourceDuration : c.duration;
             auto wave = target->insertWaveClip(juce::String(c.name), fileFor(c.source),
@@ -249,9 +313,10 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
         }
     }
     if (auto v = edit->getMasterVolumePlugin()) v->setVolumeDb(gainDb(project.masterGain()));
-    impl_->clips.clear(); impl_->tracks.clear(); impl_->pads.clear(); impl_->preparedProject = nullptr;
+    impl_->clips.clear(); impl_->effects.clear(); impl_->tracks.clear(); impl_->pads.clear(); impl_->preparedProject = nullptr;
     impl_->edit = std::move(edit);
     impl_->tracks = std::move(newTracks); impl_->clips = std::move(newClips);
+    impl_->effects = std::move(newEffects); impl_->loadedProject = &project;
     impl_->tempo = project.bpm();
 }
 void TracktionSession::preparePerformance(const Project& project, const std::filesystem::path& file) {
@@ -389,6 +454,21 @@ void TracktionSession::setMetronome(bool enabled, float gain) {
         impl_->edit->clickTrackRecordingOnly = false;
         impl_->edit->setClickTrackVolume(gain);
     }
+}
+void TracktionSession::setTrackEffect(Project& project, Id track, Id id, EffectSettings settings, bool enabled) {
+    if (impl_->loadedProject!=&project) throw std::logic_error("load the same project first");
+    validateEffect(settings);
+    const auto& model=project.trackEffect(track,id);
+    auto& bound=impl_->effects.at(id);
+    if (bound.track!=track || model.settings.index()!=settings.index()
+        || bound.settings.index()!=settings.index())
+        throw std::invalid_argument("effect type or track mismatch");
+    if (const auto* delay=std::get_if<Delay>(&settings))
+        if (delay->milliseconds!=std::get<Delay>(bound.settings).milliseconds)
+            throw std::logic_error("change delay time in project, then reload the stopped arrangement");
+    applyEffect(*bound.plugin,settings,enabled);
+    project.configureTrackEffect(track,id,settings,enabled);
+    bound.settings=std::move(settings);
 }
 void TracktionSession::setTrackGain(Id id, double gain) {
     if (auto* v = impl_->tracks.at(id)->getVolumePlugin()) v->setVolumeDb(gainDb(gain));
