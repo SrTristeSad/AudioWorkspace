@@ -63,6 +63,51 @@ int main() {
         try { p.addTrackEffect(base,Pitch{25}); } catch(const std::invalid_argument&) { rejected=true; }
         check(rejected,"invalid pitch rejected");
         validateEffect(Reverb{});
+        // Non-destructive timeline geometry is measured in timeline vs source seconds.
+        Project timeline;
+        auto t1=timeline.addTrack("Source"),t2=timeline.addTrack("Destination");
+        auto original=timeline.addAudio(t1,"Clip","source.wav",2,10);
+        timeline.setClipFades(original,1,2);
+        timeline.setClipPan(original,-.3);
+        timeline.trimClip(original,3,10);
+        check(timeline.clipInfo(original).sourceOffset==1 && timeline.clipInfo(original).duration==7,
+              "trim keeps original audio interval");
+        check(timeline.clipInfo(original).fadeIn==0 && timeline.clipInfo(original).fadeOut==0,
+              "trim adjusts edge fades");
+        timeline.trimClip(original,2,12);
+        timeline.setClipFades(original,1,2);
+        timeline.setClipSpeed(original,2,true);
+        check(timeline.clipInfo(original).duration==5 && timeline.clipInfo(original).fadeOut==1
+              && timeline.clipInfo(original).sourceOffset==0 && timeline.clipInfo(original).preservePitch,
+              "speed scales duration and fades, preserves source");
+        auto tail=timeline.splitClip(original,4);
+        check(timeline.clipInfo(tail).sourceOffset==4 && timeline.clipInfo(tail).duration==3
+              && timeline.clipInfo(tail).speed==2 && timeline.clipInfo(tail).pan==-.3,
+              "split at nonunit speed");
+        timeline.moveClipToTrack(tail,t2,8);
+        check(timeline.tracks()[1].clips.front().id==tail && timeline.clipInfo(tail).start==8,
+              "move clip across tracks");
+        rejected=false;
+        try { timeline.trimClip(tail,8,20); } catch(const std::invalid_argument&) { rejected=true; }
+        check(rejected && timeline.clipInfo(tail).duration==3,"overtrim rejected without mutation");
+        rejected=false;
+        try { timeline.setClipFades(tail,2,2); } catch(const std::invalid_argument&) { rejected=true; }
+        check(rejected,"overlapping fades rejected");
+        rejected=false;
+        try { timeline.setClipSpeed(tail,0); } catch(const std::invalid_argument&) { rejected=true; }
+        check(rejected,"invalid speed rejected");
+        auto lp=timeline.addPad("Loop","loop.wav",2,PadMode::loop);
+        timeline.beginPerformance(0);
+        auto lc=*timeline.triggerPad(lp,1);
+        timeline.triggerPad(lp,8);
+        timeline.finishPerformance(8);
+        timeline.setClipSpeed(lc,2,false);
+        auto lt=timeline.splitClip(lc,2.25);
+        check(timeline.clipInfo(lt).loop && std::abs(timeline.clipInfo(lt).sourceOffset-.5)<1e-9,
+              "loop split preserves phase across wraps");
+        timeline.trimClip(lt,2.5,4.5);
+        check(std::abs(timeline.clipInfo(lt).sourceOffset-1)<1e-9 && timeline.clipInfo(lt).duration==2,
+              "loop trim preserves phase");
         std::cout << "All project tests passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

@@ -19,6 +19,9 @@ struct Clip {
     double start{}, duration{}, sourceOffset{}, sourceDuration{};
     double gain{1.0}, pan{}, fadeIn{}, fadeOut{};
     bool loop{};
+    // Timeline times are seconds; sourceOffset/sourceDuration use original-file seconds.
+    double speed{1.0};
+    bool preservePitch{false};
 };
 
 struct Track {
@@ -69,7 +72,16 @@ public:
     void moveTrackEffect(Id track, Id effect, std::size_t newIndex);
     void eraseTrackEffect(Id track, Id effect);
     void setClipGain(Id clip, double gain);
+    const Clip& clipInfo(Id clip) const;
+    void setClipPan(Id clip, double pan);
+    void setClipFades(Id clip, double fadeIn, double fadeOut);
+    // New boundaries are timeline seconds. Extension is limited by the source
+    // range for non-loop clips. Loop trims preserve the original cycle/phase.
+    void trimClip(Id clip, double newStart, double newEnd);
+    // Keep the same source material and start; resize timeline duration/fades.
+    void setClipSpeed(Id clip, double speed, bool preservePitch = true);
     void moveClip(Id clip, double start);
+    void moveClipToTrack(Id clip, Id destination, double start);
     Id duplicateClip(Id clip);
     Id splitClip(Id clip, double projectTime);
     void eraseClip(Id clip);

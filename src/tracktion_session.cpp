@@ -261,8 +261,11 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
     for (const auto& t : project.tracks())
         for (const auto& c : t.clips) {
             const auto length = audioDuration(c.source);
-            if (c.sourceOffset >= length || c.sourceDuration > length + 0.02)
-                throw std::runtime_error("clip range outside source audio");
+            if (c.sourceOffset < 0 || c.sourceOffset >= length || c.sourceDuration > length + 0.02
+                || (!c.loop && c.sourceOffset+c.duration*c.speed > length+0.02)
+                || !std::isfinite(c.start+c.duration)
+                || tp(c.start+c.duration)>te::Edit::getMaximumEditEnd())
+                throw std::runtime_error("clip range outside source audio or edit timeline");
         }
     impl_->stopDispatch();
     impl_->pending.clear(); impl_->dispatchError = nullptr;
@@ -297,18 +300,47 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
             newEffects.emplace(effect.id,Impl::BoundEffect{model.id,plugin,effect.settings});
         }
         for (const auto& c : model.clips) {
-            const double initialLength = c.loop ? c.sourceDuration : c.duration;
+            const double initialLength = c.loop ? c.sourceDuration : c.duration*c.speed;
             auto wave = target->insertWaveClip(juce::String(c.name), fileFor(c.source),
-                {{tp(c.start), tp(c.start + initialLength)}, td(c.sourceOffset)}, false);
+                {{tp(c.start), tp(c.start + initialLength)}, td(0)}, false);
             if (!wave) throw std::runtime_error("Tracktion failed to insert clip");
+            wave->setAutoTempo(false);
+            wave->setAutoPitch(false);
+            wave->setAutoCrossfade(false);
+            const auto mode = c.preservePitch && c.speed!=1.0
+                ? te::TimeStretcher::soundtouchBetter : te::TimeStretcher::disabled;
+            if (mode!=te::TimeStretcher::disabled
+                && te::TimeStretcher::checkModeIsAvailable(mode)==te::TimeStretcher::disabled)
+                throw std::runtime_error("clip time stretch backend unavailable");
+            wave->setTimeStretchMode(mode);
+            wave->setSpeedRatio(c.speed);
             if (c.loop) {
-                wave->setLoopRange({tp(0), tp(c.sourceDuration)});
-                wave->setLength(td(c.duration), false);
+                // Tracktion stores loop range in playback seconds, not raw source seconds.
+                wave->setLoopRange({tp(0),tp(c.sourceDuration/c.speed)});
+                if (!wave->isLooping()) throw std::runtime_error("native clip loop could not be set");
             }
+            // Set all geometry together; setLength(false) shifts the offset.
+            wave->setPosition({{tp(c.start),tp(c.start+c.duration)},td(c.sourceOffset/c.speed)});
+            const auto native=wave->getPosition();
+            auto near=[](double a,double b){return std::abs(a-b)<1e-6;};
+            if (c.loop && (!near(wave->getLoopStart().inSeconds(),0)
+                           || !near(wave->getLoopLength().inSeconds(),c.sourceDuration/c.speed)))
+                throw std::runtime_error("native loop range differs from project");
+            if (wave->getTimeStretchMode()!=mode)
+                throw std::runtime_error("native clip stretch mode differs from project");
+            if (!near(native.getStart().inSeconds(),c.start)
+                || !near(native.getLength().inSeconds(),c.duration)
+                || !near(native.getOffset().inSeconds(),c.sourceOffset/c.speed)
+                || !near(wave->getSpeedRatio(),c.speed))
+                throw std::runtime_error("native clip geometry differs from project");
             wave->setGainDB(gainDb(c.gain));
             wave->setPan(static_cast<float>(c.pan));
-            wave->setFadeIn(td(c.fadeIn));
-            wave->setFadeOut(td(c.fadeOut));
+            wave->setFadeIn(td(0)); wave->setFadeOut(td(0));
+            wave->setFadeIn(td(c.fadeIn)); wave->setFadeOut(td(c.fadeOut));
+            if (!near(wave->getFadeIn().inSeconds(),c.fadeIn)
+                || !near(wave->getFadeOut().inSeconds(),c.fadeOut)
+                || !near(wave->getPan(),c.pan))
+                throw std::runtime_error("native clip mix differs from project");
             newClips.emplace(c.id, wave);
         }
     }

@@ -10,6 +10,14 @@ namespace {
 void require(bool ok, const char* msg) { if (!ok) throw std::invalid_argument(msg); }
 void nonnegative(double v) { require(std::isfinite(v) && v >= 0, "invalid time"); }
 void positive(double v) { require(std::isfinite(v) && v > 0, "invalid duration"); }
+double wrapped(double offset,double cycle) {
+    auto phase=std::fmod(offset,cycle);
+    return phase<0 ? phase+cycle : phase;
+}
+void fitFades(Clip& c) {
+    c.fadeIn=std::min(c.fadeIn,c.duration);
+    c.fadeOut=std::min(c.fadeOut,std::max(0.0,c.duration-c.fadeIn));
+}
 void validGain(double v) { require(std::isfinite(v) && v >= 0 && v <= 1.5, "gain outside [0, 1.5]"); }
 }
 Track& Project::track(Id id) {
@@ -110,30 +118,90 @@ void Project::eraseTrackEffect(Id tid, Id eid) {
     std::erase_if(track(tid).effects,[&](const auto& e){return e.id==eid;});
 }
 void Project::setClipGain(Id id, double gain) { validGain(gain); clip(id).gain = gain; }
+const Clip& Project::clipInfo(Id id) const {
+    for (const auto& t:tracks_) for (const auto& c:t.clips) if (c.id==id) return c;
+    throw std::out_of_range("unknown clip");
+}
+void Project::setClipPan(Id id,double pan) {
+    require(std::isfinite(pan) && pan>=-1 && pan<=1,"pan outside [-1, 1]");
+    clip(id).pan=std::abs(static_cast<float>(pan))<.01 ? 0.0 : pan;
+}
+void Project::setClipFades(Id id,double in,double out) {
+    require(!recording_,"stop recording before editing clips");
+    nonnegative(in); nonnegative(out);
+    auto& c=clip(id);
+    require(in+out<=c.duration+1e-9,"fades overlap or exceed clip");
+    c.fadeIn=in; c.fadeOut=out; fitFades(c);
+}
+void Project::trimClip(Id id,double start,double end) {
+    require(!recording_,"stop recording before editing clips");
+    nonnegative(start); nonnegative(end); positive(end-start);
+    auto& original=clip(id);
+    auto c=original;
+    double nextOffset=c.sourceOffset+(start-c.start)*c.speed;
+    double nextDuration=end-start;
+    require(std::isfinite(nextOffset),"invalid source offset");
+    if (c.loop) nextOffset=wrapped(nextOffset,c.sourceDuration);
+    else {
+        require(nextOffset>=-1e-9 && nextOffset+nextDuration*c.speed<=c.sourceDuration+1e-9,
+                "clip trim outside available source");
+        nextOffset=std::max(0.0,nextOffset);
+    }
+    // Keep only surviving portions of the original edge fades.
+    c.fadeIn=std::max(0.0,c.fadeIn-std::max(0.0,start-c.start));
+    c.fadeOut=std::max(0.0,c.fadeOut-std::max(0.0,c.start+c.duration-end));
+    c.start=start; c.duration=nextDuration; c.sourceOffset=nextOffset;
+    fitFades(c);
+    original=std::move(c);
+}
+void Project::setClipSpeed(Id id,double speed,bool preservePitch) {
+    require(!recording_,"stop recording before editing clips");
+    require(std::isfinite(speed) && speed>=.25 && speed<=4,"speed outside [0.25, 4]");
+    auto& c=clip(id);
+    const auto scale=c.speed/speed;
+    positive(c.duration*scale);
+    require(std::isfinite(c.start+c.duration*scale),"clip end outside timeline");
+    c.duration*=scale; c.fadeIn*=scale; c.fadeOut*=scale;
+    c.speed=speed; c.preservePitch=preservePitch;
+}
+void Project::moveClipToTrack(Id id,Id destination,double start) {
+    require(!recording_,"stop recording before editing clips");
+    nonnegative(start);
+    auto& origin=containing(id);
+    auto& target=track(destination);
+    if (&origin==&target) { moveClip(id,start); return; }
+    auto c=clip(id);
+    require(std::isfinite(start+c.duration),"invalid clip end");
+    c.start=start;
+    target.clips.push_back(std::move(c));
+    std::erase_if(origin.clips,[&](const auto& v){return v.id==id;});
+}
 void Project::moveClip(Id id, double start) {
     require(!recording_, "stop recording before editing clips");
-    nonnegative(start); clip(id).start = start;
+    nonnegative(start); auto& c=clip(id); require(std::isfinite(start+c.duration),"invalid clip end"); c.start = start;
 }
 Id Project::duplicateClip(Id id) {
     require(!recording_, "stop recording before editing clips");
     auto& t = containing(id);
-    auto c = clip(id); c.id = newId(); c.start += c.duration;
+    auto c = clip(id); require(std::isfinite(c.start+2*c.duration),"invalid duplicate end"); c.id = newId(); c.start += c.duration;
     t.clips.push_back(c); return c.id;
 }
 Id Project::splitClip(Id id, double at) {
     require(!recording_, "stop recording before editing clips");
     nonnegative(at);
     auto& t = containing(id);
-    auto& left = clip(id);
-    require(!left.loop, "loop splitting is not implemented");
-    require(at > left.start && at < left.start + left.duration, "split must be inside clip");
-    auto right = left; right.id = newId();
-    const double first = at - left.start;
-    right.start = at; right.duration -= first; right.sourceOffset += first;
-    right.fadeIn = 0; left.fadeOut = 0; left.duration = first;
-    left.fadeIn = std::min(left.fadeIn, left.duration);
-    right.fadeOut = std::min(right.fadeOut, right.duration);
+    auto firstClip = clip(id);
+    require(at > firstClip.start && at < firstClip.start + firstClip.duration, "split must be inside clip");
+    auto right = firstClip; right.id = newId();
+    const double first = at - firstClip.start;
+    right.start=at; right.duration-=first;
+    right.sourceOffset+=first*firstClip.speed;
+    if (right.loop) right.sourceOffset=wrapped(right.sourceOffset,right.sourceDuration);
+    right.fadeIn=0; firstClip.fadeOut=0; firstClip.duration=first;
+    fitFades(firstClip); fitFades(right);
+    // Append before changing the left clip, so allocation failure cannot trim it.
     t.clips.push_back(right);
+    clip(id)=std::move(firstClip);
     return right.id;
 }
 void Project::eraseClip(Id id) {

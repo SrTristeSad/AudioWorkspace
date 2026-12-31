@@ -162,7 +162,37 @@ void livePadTest() {
         require(found!=std::string::npos,"native effect missing or out of order in saved edit");
         offset=found+1;
     }
-    std::cout << "Hosted live pad playback, recording, quantization, metronome and track effects passed\n";
+    // Native clip mapping: unequal source/timeline units, fades and split loop phase.
+    aw::Project edits;
+    auto edTrack=edits.addTrack("Trimmed");
+    auto edClip=edits.addAudio(edTrack,"Source",wav,0,.1);
+    edits.trimClip(edClip,.02,.08);
+    edits.setClipFades(edClip,.005,.01);
+    edits.setClipPan(edClip,-.25);
+    edits.setClipSpeed(edClip,2,true);
+    auto edRight=edits.splitClip(edClip,.035);
+    edits.moveClipToTrack(edRight,edits.addTrack("Moved"),.12);
+    auto lp=edits.addPad("Loop",wav,.1,aw::PadMode::loop);
+    edits.beginPerformance(.2);
+    auto lc=*edits.triggerPad(lp,.2);
+    edits.triggerPad(lp,3.2);
+    edits.finishPerformance(3.2);
+    edits.setClipSpeed(lc,.5,false);
+    auto lr=edits.splitClip(lc,.47);
+    require(std::abs(edits.clipInfo(lr).sourceOffset-.035)<1e-8,"loop source phase calculation");
+    auto timelineFile=folder/"timeline.tracktionedit";
+    session.loadProject(edits,timelineFile); // validates actual engine geometry for every clip
+    require(session.save(timelineFile),"edited timeline save failed");
+    session.seek(.5);
+    session.play();
+    float audible=0;
+    for(int attempt=0;attempt<15 && audible<.005f;++attempt) {
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+        audible=std::max(audible,pump(20));
+    }
+    require(audible>.005f,"edited loop playback did not reach output");
+    session.stop();
+    std::cout << "Hosted live pad playback, recording, quantization, metronome, track effects and timeline edits passed\n";
 }
 }
 

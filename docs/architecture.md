@@ -35,7 +35,7 @@
   each hosted audio block; this is not sample-accurate or a hard latency bound.
   The pending queue holds 1024 launches, independent of the pad count.
   One-shot clips retain full duration even on early stop. Undo/redo, waveform
-  cache, complete persistence, native UI, tempo stretching and physical-device
+  cache, complete persistence, native UI, tempo-following loops and physical-device
   latency characterization remain.
 - Each track stores an ordered, non-destructive chain of native Tracktion
   effects with stable IDs: four-band EQ (frequency/gain/Q), compressor
@@ -49,6 +49,17 @@
   Delay time changes require rebuilding so increasing delay length does not
   allocate in the audio callback. Full project metadata persistence and UI
   controls remain future work. Pitch shifting may introduce algorithm latency.
+- Studio clips support non-destructive edge trims (including extension back
+  into the imported source range), splits, cross-track moves, duplicates,
+  deletion, independent gain/pan and fade-in/out. Splits of loop clips retain
+  their playback phase. Speed is 0.25–4x; source time stays fixed while
+  duration and fades scale, with optional SoundTouch pitch preservation.
+  Fades are shortened/restarted at new edges rather than retaining the exact
+  pre-cut envelope when cutting inside a fade. Source files are never rewritten.
+  Structural clip changes are applied on reloading the stopped arrangement,
+  not yet through live UI gestures. The adapter checks native clip geometry
+  (speed, offset, duration and start), including conversion from source seconds
+  to playback seconds. Native edit save retains the resulting clip settings.
 - The Windows workflow builds actual Tracktion and runs model, pad DSP, beat grid and
   hosted audio tests. The hosted test sends generated non-musical PCM through
   the engine and verifies audition, loop, mute, recording, Studio save, quantization, effects and click-track
