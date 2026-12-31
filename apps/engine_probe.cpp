@@ -68,7 +68,45 @@ void livePadTest() {
     require(project.tracks().front().clips.front().duration>.05,"transport clock did not advance");
     session.loadProject(project,folder/"studio.tracktionedit");
     require(session.save(folder/"studio.tracktionedit"),"studio save failed");
-    std::cout << "Hosted live pad playback and recording passed\n";
+    // Check quantized launch against real hosted output and the recorded clip.
+    aw::Project quantized;
+    auto shot = quantized.addPad("Shot",wav,.1,aw::PadMode::oneShot);
+    auto loop = quantized.addPad("Loop",wav,.1,aw::PadMode::loop);
+    session.preparePerformance(quantized,folder/"quantized.tracktionedit");
+    session.setTempo(quantized,100);
+    require(quantized.bpm()==100,"BPM not updated in project");
+    session.setQuantization(aw::Quantization::quarter);
+    session.beginPerformance(quantized);
+    require(pump(20)<.001f,"unexpected playback before pad press");
+    require(!session.pressPad(quantized,shot).has_value(),"quantized pad recorded before grid");
+    require(session.pendingPadCount()==1,"launch not queued");
+    session.pressPad(quantized,loop);
+    session.pressPad(quantized,loop);
+    require(session.pendingPadCount()==1,"opposite loop toggles did not cancel");
+    require(pump(20)<.001f,"quantized pad launched too early");
+    require(pump(100)>.005f,"quantized pad failed to reach output");
+    require(session.pendingPadCount()==0,"dispatched launch still queued");
+    const auto& clips = quantized.tracks().front().clips;
+    require(clips.size()==1 && std::abs(clips.front().start-.6)<1e-6,
+            "recorded pad not aligned to 100 BPM quarter grid");
+    session.pressPad(quantized,shot);
+    require(session.pendingPadCount()==1,"second quantized press not queued");
+    session.finishPerformance(quantized);
+    require(session.pendingPadCount()==0 && clips.size()==1,
+            "stopping created a clip for a canceled launch");
+
+    // Native Tracktion click track: audible during playback, silent when off.
+    aw::Project click;
+    click.addTrack("Empty");
+    session.loadProject(click,folder/"click.tracktionedit");
+    session.setMetronome(true,1.f);
+    session.play();
+    require(pump(220)>.01f,"native metronome did not reach output");
+    session.setMetronome(false);
+    pump(40);
+    require(pump(150)<.001f,"metronome did not switch off");
+    session.stop();
+    std::cout << "Hosted live pad playback, recording, quantization and metronome passed\n";
 }
 }
 

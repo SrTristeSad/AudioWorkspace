@@ -22,11 +22,22 @@
   changes and structural edits require re-preparation. Pad gain is read on
   triggering; track and master gain are live. Muted tracks keep processing so
   voice position and queued events do not freeze.
-- Event alignment is at control/audio-block granularity, not sample-accurate
-  event scheduling. One-shot model clips retain their full duration even if the
-  session is stopped early. Quantization, undo/redo, waveform cache, complete
-  project persistence, native UI and device latency characterization remain.
-- The Windows workflow builds actual Tracktion and runs model, pad DSP, and
+- The beat grid supports off, bar (4/4), quarter, eighth and sixteenth notes.
+  One-shots and loop toggles can be queued to the next grid boundary during
+  playback/recording; hold pads and stopped previews remain immediate.
+  Opposite loop toggles on the same boundary cancel. Stop, seek, reprepare and
+  grid changes cancel pending launches. BPM changes use the session API while
+  stopped (constant tempo). Tempo sync aligns launch times, not sample lengths.
+- The native Tracktion click track provides the metronome and gain (0.2–1.0).
+  It is a monitoring aid, not an additional recorded pad or clip.
+- Quantized recorded clips align to grid timestamps. Audio launches are
+  dispatched by the message-thread timer (5 ms requested interval) or before
+  each hosted audio block; this is not sample-accurate or a hard latency bound.
+  The pending queue holds 1024 launches, independent of the pad count.
+  One-shot clips retain full duration even on early stop. Undo/redo, waveform
+  cache, complete persistence, native UI, tempo stretching and physical-device
+  latency characterization remain.
+- The Windows workflow builds actual Tracktion and runs model, pad DSP, beat grid and
   hosted audio tests. The hosted test sends generated non-musical PCM through
-  the engine and verifies audition, loop, mute, recording and Studio save with
-  no physical audio device. This is not a physical-device latency test.
+  the engine and verifies audition, loop, mute, recording, Studio save, quantization and click-track
+  output with no physical audio device. This is not a physical-device latency test.

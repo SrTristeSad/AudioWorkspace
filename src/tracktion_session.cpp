@@ -3,6 +3,8 @@
 #include "aw/pad_voice.hpp"
 #include <algorithm>
 #include <limits>
+#include <exception>
+#include <utility>
 #include <tracktion_engine/tracktion_engine.h>
 #include <cmath>
 #include <stdexcept>
@@ -79,7 +81,7 @@ std::unique_ptr<PadVoicePlayer> decodePad(te::Engine& engine, const Pad& pad) {
 }
 
 }
-struct TracktionSession::Impl {
+struct TracktionSession::Impl : private juce::Timer {
     te::Engine engine{"Audio Workspace", nullptr, std::make_unique<SessionBehaviour>()};
     std::unique_ptr<te::Edit> edit;
     std::unordered_map<Id, te::AudioTrack*> tracks;
@@ -92,6 +94,13 @@ struct TracktionSession::Impl {
     const Project* preparedProject{};
     Project* recordingProject{};
     double lastTime{};
+    double tempo{120};
+    Quantization grid{Quantization::off};
+    struct Launch { Id pad; PadMode mode; float gain; double time; };
+    std::vector<Launch> pending;
+    bool metronome{};
+    float metronomeGain{.6f};
+    std::exception_ptr dispatchError;
     bool hosted{};
     explicit Impl(AudioMode mode) : hosted(mode == AudioMode::hosted) {
         engine.getPluginManager().createBuiltInType<PadPlaybackPlugin>();
@@ -105,7 +114,52 @@ struct TracktionSession::Impl {
             dm.dispatchPendingUpdates();
         }
     }
+    ~Impl() override { stopTimer(); }
+    void startDispatch() { if (!hosted) startTimer(5); }
+    void stopDispatch() { stopTimer(); }
+    void timerCallback() override {
+        try { dispatch(); }
+        catch (...) { dispatchError = std::current_exception(); pending.clear(); stopTimer(); }
+    }
+    void checkDispatch() {
+        if (!dispatchError) return;
+        auto error = std::exchange(dispatchError, {});
+        startDispatch();
+        std::rethrow_exception(error);
+    }
+    double clock() {
+        auto& transport = getEdit().getTransport();
+        auto* context = transport.getCurrentPlaybackContext();
+        const auto time = context && context->isPlaying() ? context->getPosition() : transport.getPosition();
+        return std::max(0.0,time.inSeconds());
+    }
+    void dispatch() {
+        if (pending.empty()) return;
+        if (!getEdit().getTransport().isPlaying()) { pending.clear(); return; }
+        const double now = clock();
+        while (!pending.empty() && pending.front().time <= now) {
+            const auto launch = pending.front();
+            auto& p = pads.at(launch.pad);
+            float gain = launch.gain;
+            if (recordingProject) {
+                auto it = std::find_if(recordingProject->pads().begin(),recordingProject->pads().end(),
+                    [&](const auto& model){return model.id == launch.pad;});
+                if (it == recordingProject->pads().end() || it->mode != launch.mode
+                    || recordingProject->bpm() != tempo)
+                    throw std::logic_error("pad or BPM changed while a launch was pending");
+                gain = static_cast<float>(it->gain);
+            }
+            if (!p.plugin->voice->press(launch.mode, gain))
+                throw std::runtime_error("pad command queue full during quantized launch");
+            pending.erase(pending.begin());
+            if (recordingProject) {
+                lastTime = std::max(lastTime,launch.time);
+                recordingProject->triggerPad(launch.pad,lastTime);
+            }
+        }
+    }
     void requireProject(Project& p) {
+        checkDispatch();
         if (preparedProject != &p || (recordingProject && recordingProject != &p)
             || (p.recording() != (recordingProject != nullptr)))
             throw std::logic_error("prepare the same project and use the session recording API");
@@ -124,10 +178,7 @@ struct TracktionSession::Impl {
             if (!p.plugin->voice->stop()) throw std::runtime_error("pad command queue full; retry stop");
     }
     double eventTime() {
-        auto& transport = getEdit().getTransport();
-        auto* context = transport.getCurrentPlaybackContext();
-        const auto time = context && context->isPlaying() ? context->getPosition() : transport.getPosition();
-        lastTime = std::max(lastTime, time.inSeconds());
+        lastTime = std::max(lastTime,clock());
         return lastTime;
     }
     te::Edit& getEdit() {
@@ -137,6 +188,7 @@ struct TracktionSession::Impl {
 };
 TracktionSession::TracktionSession(AudioMode mode) : impl_(std::make_unique<Impl>(mode)) {}
 TracktionSession::~TracktionSession() {
+    impl_->stopDispatch();
     if (impl_->edit) impl_->edit->getTransport().stop(false, true);
     impl_->clips.clear(); impl_->pads.clear(); impl_->edit.reset();
     if (impl_->hosted) {
@@ -159,10 +211,15 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
             if (c.sourceOffset >= length || c.sourceDuration > length + 0.02)
                 throw std::runtime_error("clip range outside source audio");
         }
+    impl_->stopDispatch();
+    impl_->pending.clear(); impl_->dispatchError = nullptr;
     if (impl_->edit) impl_->edit->getTransport().stop(false, true);
     auto edit = te::createEmptyEdit(impl_->engine, fileFor(file));
     if (!edit) throw std::runtime_error("cannot create edit");
     edit->tempoSequence.getTempo(0)->setBpm(project.bpm());
+    edit->clickTrackEnabled = impl_->metronome;
+    edit->clickTrackRecordingOnly = false;
+    edit->setClickTrackVolume(impl_->metronomeGain);
     edit->ensureNumberOfAudioTracks(static_cast<int>(project.tracks().size()));
 
     std::unordered_map<Id, te::AudioTrack*> newTracks;
@@ -195,6 +252,7 @@ void TracktionSession::loadProject(const Project& project, const std::filesystem
     impl_->clips.clear(); impl_->tracks.clear(); impl_->pads.clear(); impl_->preparedProject = nullptr;
     impl_->edit = std::move(edit);
     impl_->tracks = std::move(newTracks); impl_->clips = std::move(newClips);
+    impl_->tempo = project.bpm();
 }
 void TracktionSession::preparePerformance(const Project& project, const std::filesystem::path& file) {
     if (project.recording() || impl_->recordingProject) throw std::logic_error("finish recording before preparing");
@@ -213,11 +271,36 @@ void TracktionSession::preparePerformance(const Project& project, const std::fil
     }
     impl_->getEdit().getTransport().ensureContextAllocated(true);
     impl_->preparedProject = &project;
+    impl_->startDispatch();
 }
 std::optional<Id> TracktionSession::pressPad(Project& project, Id id) {
     auto& live = impl_->live(project,id);
     const auto it = std::find_if(project.pads().begin(),project.pads().end(),[&](const auto& p){return p.id==id;});
-    const auto time = impl_->recordingProject ? impl_->eventTime() : position();
+    impl_->dispatch();
+    if (project.bpm() != impl_->tempo) throw std::logic_error("use setTempo or reprepare after BPM changes");
+    const double now = impl_->clock();
+    if (impl_->grid != Quantization::off && it->mode != PadMode::hold
+        && impl_->getEdit().getTransport().isPlaying()) {
+        const auto when = quantizedLaunchTime(now,impl_->tempo,impl_->grid);
+        if (when > now + 1e-8) {
+            // Two loop toggles on the same boundary cancel one another.
+            if (it->mode == PadMode::loop) {
+                auto prior = std::find_if(impl_->pending.begin(),impl_->pending.end(),[&](const auto& e) {
+                    return e.pad == id && std::abs(e.time-when)<1e-8;
+                });
+                if (prior != impl_->pending.end()) {
+                    impl_->pending.erase(prior); return std::nullopt;
+                }
+            }
+            if (impl_->pending.size() >= 1024) throw std::runtime_error("too many pending pad launches");
+            Impl::Launch launch{id,it->mode,static_cast<float>(it->gain),when};
+            auto pos = std::upper_bound(impl_->pending.begin(),impl_->pending.end(),when,
+                [](double time,const auto& entry){return time < entry.time;});
+            impl_->pending.insert(pos,launch);
+            return std::nullopt;
+        }
+    }
+    const auto time = impl_->recordingProject ? impl_->eventTime() : now;
     if (!live.plugin->voice->press(it->mode, static_cast<float>(it->gain)))
         throw std::runtime_error("pad command queue full; retry press");
     return project.triggerPad(id,time);
@@ -225,6 +308,7 @@ std::optional<Id> TracktionSession::pressPad(Project& project, Id id) {
 void TracktionSession::releasePad(Project& project, Id id) {
     auto& live = impl_->live(project,id);
     if (live.snapshot.mode != PadMode::hold) return;
+    impl_->dispatch();
     const auto time = impl_->recordingProject ? impl_->eventTime() : position();
     if (!live.plugin->voice->release()) throw std::runtime_error("pad command queue full; retry release");
     project.releasePad(id,time);
@@ -232,8 +316,10 @@ void TracktionSession::releasePad(Project& project, Id id) {
 void TracktionSession::beginPerformance(Project& project) {
     impl_->requireProject(project);
     if (impl_->recordingProject) throw std::logic_error("already recording");
+    impl_->pending.clear();
     impl_->stopPads();
-    impl_->lastTime = position();
+    if (project.bpm() != impl_->tempo) throw std::logic_error("use setTempo before recording");
+    impl_->lastTime = impl_->clock();
     project.beginPerformance(impl_->lastTime);
     impl_->recordingProject = &project;
     play();
@@ -241,6 +327,7 @@ void TracktionSession::beginPerformance(Project& project) {
 void TracktionSession::finishPerformance(Project& project) {
     impl_->requireProject(project);
     if (!impl_->recordingProject) throw std::logic_error("no recording in progress");
+    impl_->pending.clear();
     impl_->stopPads();
     project.finishPerformance(impl_->eventTime());
     impl_->recordingProject = nullptr;
@@ -249,6 +336,7 @@ void TracktionSession::finishPerformance(Project& project) {
 void TracktionSession::processHostedBlock(float* left, float* right, int frames) {
     if (!impl_->hosted || !left || !right || frames != 256)
         throw std::invalid_argument("hosted mode requires a stereo 256-frame block");
+    dispatchPendingPads();
     float* channels[] = {left,right};
     juce::AudioBuffer<float> buffer(channels,2,frames);
     juce::MidiBuffer midi;
@@ -261,16 +349,46 @@ bool TracktionSession::save(const std::filesystem::path& file) {
 void TracktionSession::play() { impl_->getEdit().getTransport().play(false); }
 void TracktionSession::stop() {
     if (impl_->recordingProject) throw std::logic_error("finish recording before stopping");
+    impl_->pending.clear();
     impl_->stopPads();
     impl_->getEdit().getTransport().stop(false, !impl_->preparedProject);
 }
 void TracktionSession::seek(double seconds) {
     if (impl_->recordingProject) throw std::logic_error("finish recording before seeking");
     if (!std::isfinite(seconds) || seconds < 0) throw std::invalid_argument("invalid position");
+    impl_->pending.clear();
     impl_->getEdit().getTransport().setPosition(tp(seconds));
 }
 double TracktionSession::position() const {
     return impl_->getEdit().getTransport().getPosition().inSeconds();
+}
+void TracktionSession::setQuantization(Quantization q) {
+    (void)quantizedLaunchTime(0,impl_->tempo,q);
+    impl_->checkDispatch();
+    if (impl_->grid != q) { impl_->dispatch(); impl_->pending.clear(); impl_->grid = q; }
+}
+Quantization TracktionSession::quantization() const { return impl_->grid; }
+std::size_t TracktionSession::pendingPadCount() const { return impl_->pending.size(); }
+void TracktionSession::dispatchPendingPads() { impl_->checkDispatch(); impl_->dispatch(); }
+void TracktionSession::setTempo(Project& project, double bpm) {
+    impl_->requireProject(project);
+    if (impl_->recordingProject || impl_->getEdit().getTransport().isPlaying())
+        throw std::logic_error("stop playback before changing tempo");
+    project.setBpm(bpm);
+    impl_->pending.clear();
+    impl_->getEdit().tempoSequence.getTempo(0)->setBpm(bpm);
+    impl_->tempo = bpm;
+}
+void TracktionSession::setMetronome(bool enabled, float gain) {
+    if (!std::isfinite(gain) || gain < .2f || gain > 1.0f)
+        throw std::invalid_argument("metronome gain outside [0.2, 1]");
+    impl_->metronome = enabled;
+    impl_->metronomeGain = gain;
+    if (impl_->edit) {
+        impl_->edit->clickTrackEnabled = enabled;
+        impl_->edit->clickTrackRecordingOnly = false;
+        impl_->edit->setClickTrackVolume(gain);
+    }
 }
 void TracktionSession::setTrackGain(Id id, double gain) {
     if (auto* v = impl_->tracks.at(id)->getVolumePlugin()) v->setVolumeDb(gainDb(gain));

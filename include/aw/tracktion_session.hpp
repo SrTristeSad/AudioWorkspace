@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "aw/project.hpp"
+#include "aw/beat_grid.hpp"
 #include <memory>
 
 namespace aw {
@@ -22,6 +23,15 @@ public:
     void preparePerformance(const Project&, const std::filesystem::path& editFile);
     std::optional<Id> pressPad(Project&, Id);
     void releasePad(Project&, Id);
+    // Quantizes one-shots and loop toggles while transport runs; hold is immediate.
+    // A queued press returns no clip ID until dispatched on the control thread.
+    void setQuantization(Quantization);
+    Quantization quantization() const;
+    std::size_t pendingPadCount() const;
+    void setTempo(Project&, double bpm);
+    void setMetronome(bool enabled, float gain = .6f);
+    // Dispatch already-due launches. Normally automatic (message-thread timer).
+    void dispatchPendingPads();
     // The same project must outlive an active recording.
     void beginPerformance(Project&);
     void finishPerformance(Project&);
